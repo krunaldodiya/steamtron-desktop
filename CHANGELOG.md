@@ -1,3 +1,14 @@
+## [0.1.80] - 2026-12-04
+
+### Fixed
+
+- Linux non-overlay launches (`use_overlay == false`) now detect explicit
+  Steam emulators placed directly inside `common/<Game>` (such as
+  `codex64.dll`, `steamclient64.dll`, or `steam_emu.ini`) when
+  `requires_steam` is disabled, setting `PROTON_DISABLE_LSTEAMCLIENT=1` and
+  native-first `WINEDLLOVERRIDES` so Proton does not inject `lsteamclient`
+  and crash emulator initialization.
+
 ## [0.1.79] - 2026-12-04
 
 ### Added

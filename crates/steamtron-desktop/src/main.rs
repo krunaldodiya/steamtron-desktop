@@ -2063,8 +2063,8 @@ fn collect_fixes_dlls(root: &Path, depth: usize, names: &mut std::collections::B
 }
 
 #[cfg(target_os = "linux")]
-fn fixes_dll_overrides(
-    fixes: &Path,
+fn merge_dll_overrides(
+    dlls: std::collections::BTreeSet<String>,
     existing: Option<&std::ffi::OsStr>,
 ) -> Option<String> {
     let mut parts: Vec<String> = existing
@@ -2084,8 +2084,6 @@ fn fixes_dll_overrides(
         .map(|name| name.trim().to_ascii_lowercase())
         .filter(|name| !name.is_empty())
         .collect();
-    let mut dlls = std::collections::BTreeSet::new();
-    collect_fixes_dlls(fixes, 0, &mut dlls);
     let mut added = false;
     for stem in dlls {
         if seen.insert(stem.to_ascii_lowercase()) {
@@ -2101,6 +2099,118 @@ fn fixes_dll_overrides(
     } else {
         Some(parts.join(";"))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn fixes_dll_overrides(
+    fixes: &Path,
+    existing: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let mut dlls = std::collections::BTreeSet::new();
+    collect_fixes_dlls(fixes, 0, &mut dlls);
+    merge_dll_overrides(dlls, existing)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_common_emulator(
+    root: &Path,
+    depth: usize,
+    has_emulator: &mut bool,
+    dlls: &mut std::collections::BTreeSet<String>,
+) {
+    const KNOWN_EMULATOR_DLLS: &[&str] = &[
+        "steam_api64",
+        "steam_api",
+        "steamclient64",
+        "steamclient",
+        "codex64",
+        "codex",
+        "rune64",
+        "onlinefix64",
+        "uplay_r1_loader64",
+        "uplay_r1_loader",
+        "uplay_r2_loader64",
+        "uplay_r2_loader",
+        "upc_r1_loader64",
+        "upc_r2_loader64",
+        "dbdata",
+        "version",
+        "winmm",
+    ];
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            if entry.file_name().to_string_lossy().starts_with(".steamtron-") {
+                continue;
+            }
+            scan_common_emulator(&path, depth + 1, has_emulator, dlls);
+        } else if metadata.is_file() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let in_steam_settings = path
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("steam_settings"));
+            if matches!(
+                name.as_str(),
+                "steamclient.dll"
+                    | "steamclient64.dll"
+                    | "codex64.dll"
+                    | "codex.dll"
+                    | "rune64.dll"
+                    | "onlinefix64.dll"
+                    | "steam_emu.ini"
+                    | "cream_api.ini"
+                    | "coldclientloader.ini"
+                    | "smartsteamemu.ini"
+            ) || (name == "steam_appid.txt" && in_steam_settings)
+            {
+                *has_emulator = true;
+            }
+            if let Some(stem) = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .filter(|ext| ext.eq_ignore_ascii_case("dll"))
+                .and_then(|_| path.file_stem().and_then(|value| value.to_str()))
+            {
+                if KNOWN_EMULATOR_DLLS
+                    .iter()
+                    .any(|known| stem.eq_ignore_ascii_case(known))
+                {
+                    dlls.insert(stem.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Detect a Steam emulator shipped directly inside `common/<Game>` (for games
+/// with no `fixes/` overlay) and return the `WINEDLLOVERRIDES` string needed
+/// so Proton loads it instead of builtin `lsteamclient`.
+#[cfg(target_os = "linux")]
+fn common_emulator_overrides(
+    root: &Path,
+    existing: Option<&std::ffi::OsStr>,
+) -> Option<Option<String>> {
+    let mut has_emulator = false;
+    let mut dlls = std::collections::BTreeSet::new();
+    scan_common_emulator(root, 0, &mut has_emulator, &mut dlls);
+    if !has_emulator {
+        return None;
+    }
+    Some(merge_dll_overrides(dlls, existing))
 }
 
 #[cfg(windows)]
@@ -4804,7 +4914,23 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         #[allow(unused_mut)]
         let mut command = plan.command();
         #[cfg(target_os = "linux")]
-        sanitize_linux_child_env(&mut command);
+        {
+            sanitize_linux_child_env(&mut command);
+            if !game.launch.requires_steam {
+                let existing = plan
+                    .environment
+                    .get("WINEDLLOVERRIDES")
+                    .map(std::ffi::OsStr::new);
+                if let Some(overrides) = common_emulator_overrides(&game.installation.root, existing) {
+                    if !plan.environment.contains_key("PROTON_DISABLE_LSTEAMCLIENT") {
+                        command.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
+                    }
+                    if let Some(value) = overrides {
+                        command.env("WINEDLLOVERRIDES", value);
+                    }
+                }
+            }
+        }
         command
     };
     (
@@ -10163,5 +10289,25 @@ mod uninstall_tests {
         )
         .unwrap();
         assert_eq!(overrides, "steam_api64=n;winmm=n,b;uplay_r1_loader64=n,b");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn common_emulator_overrides_ignores_plain_steam_api_and_detects_codex() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain = temp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("steam_api64.dll"), b"dll").unwrap();
+        assert!(common_emulator_overrides(&plain, None).is_none());
+
+        let cracked = temp.path().join("cracked");
+        std::fs::create_dir_all(&cracked).unwrap();
+        std::fs::write(cracked.join("steam_api64.dll"), b"dll").unwrap();
+        std::fs::write(cracked.join("steamclient64.dll"), b"dll").unwrap();
+        std::fs::write(cracked.join("codex64.dll"), b"dll").unwrap();
+        std::fs::write(cracked.join("steam_emu.ini"), b"[Settings]").unwrap();
+
+        let overrides = common_emulator_overrides(&cracked, None).unwrap().unwrap();
+        assert_eq!(overrides, "codex64=n,b;steam_api64=n,b;steamclient64=n,b");
     }
 }
