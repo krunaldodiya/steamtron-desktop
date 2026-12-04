@@ -1290,7 +1290,15 @@ fn copy_fixes_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 
 pub fn game_layout(drive_root: &Path, game: &Game) -> Result<GameLayout, LibraryError> {
     let base = steamtronapps_root(drive_root);
-    let folder = safe_folder(&game.title)?;
+    // For linked games whose installation root already lives under the
+    // managed common folder, prefer the real folder name so paths derived
+    // from the title do not diverge from the on-disk layout.
+    let mut folder = safe_folder(&game.title)?;
+    if game.installation.root.parent() == Some(&base.join("common")) {
+        if let Some(name) = game.installation.root.file_name().and_then(|n| n.to_str()) {
+            folder = safe_folder(name)?;
+        }
+    }
     let manifest_name = game
         .metadata_app_id
         .map(|app_id| format!("appmanifest_{app_id}.json"))

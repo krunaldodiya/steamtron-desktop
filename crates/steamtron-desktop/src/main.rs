@@ -1519,6 +1519,8 @@ fn play_game(appid: String, target_id: Option<String>) -> Result<(), String> {
         }
         return play_target_without_overlay(&appid, &game, &target, &arguments);
     }
+    #[cfg(target_os = "linux")]
+    steamtron_overlay::check_platform_support().map_err(|error| error.to_string())?;
     let exe = steamtron_executable()?;
     let mut args = vec![
         "--steamtron-overlay".to_owned(),
@@ -1966,6 +1968,7 @@ fn overlay_log(message: impl AsRef<str>) {
 
 #[cfg(target_os = "linux")]
 fn has_overlay_users(merged: &std::path::Path) -> bool {
+    let canonical = std::fs::canonicalize(merged).ok();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return false;
     };
@@ -1977,13 +1980,127 @@ fn has_overlay_users(merged: &std::path::Path) -> bool {
         }
         for link in ["exe", "cwd"] {
             if let Ok(target) = std::fs::read_link(entry.path().join(link)) {
-                if target.starts_with(merged) {
+                if target.starts_with(merged)
+                    || canonical.as_ref().is_some_and(|root| target.starts_with(root))
+                {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+fn sanitize_linux_child_env(command: &mut std::process::Command) {
+    let Some(appdir) = std::env::var_os("APPDIR") else {
+        return;
+    };
+    let appdir_path = PathBuf::from(&appdir);
+    if let Some(ld_path) = std::env::var_os("LD_LIBRARY_PATH") {
+        let kept: Vec<PathBuf> = std::env::split_paths(&ld_path)
+            .filter(|entry| !entry.starts_with(&appdir_path))
+            .collect();
+        if kept.is_empty() {
+            command.env_remove("LD_LIBRARY_PATH");
+        } else if let Ok(joined) = std::env::join_paths(kept) {
+            command.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    for var in [
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "GIO_EXTRA_MODULES",
+        "GTK_PATH",
+        "GDK_PIXBUF_MODULE_FILE",
+        "QT_PLUGIN_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            if Path::new(&value).starts_with(&appdir_path) {
+                command.env_remove(var);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_fixes_dlls(root: &Path, depth: usize, names: &mut std::collections::BTreeSet<String>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            let dir_name = entry.file_name();
+            if dir_name.to_string_lossy().starts_with(".steamtron-") {
+                continue;
+            }
+            collect_fixes_dlls(&path, depth + 1, names);
+        } else if metadata.is_file() {
+            let Some(ext) = path.extension().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("dll") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if !stem.is_empty() && !stem.eq_ignore_ascii_case("lsteamclient") {
+                names.insert(stem.to_owned());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fixes_dll_overrides(
+    fixes: &Path,
+    existing: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let mut parts: Vec<String> = existing
+        .map(|value| {
+            value
+                .to_string_lossy()
+                .split(';')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen: std::collections::BTreeSet<String> = parts
+        .iter()
+        .filter_map(|part| part.split('=').next())
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut dlls = std::collections::BTreeSet::new();
+    collect_fixes_dlls(fixes, 0, &mut dlls);
+    let mut added = false;
+    for stem in dlls {
+        if seen.insert(stem.to_ascii_lowercase()) {
+            parts.push(format!("{stem}=n,b"));
+            added = true;
+        }
+    }
+    if !added && existing.is_none() {
+        return None;
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(";"))
+    }
 }
 
 #[cfg(windows)]
@@ -2274,11 +2391,14 @@ fn try_overlay_wrapper() -> Option<i32> {
             let compat = compat
                 .as_deref()
                 .ok_or("missing --compat for a managed Proton launch")?;
+            let compat = steamtron_core::runtime::compat_data_path(Path::new(compat));
             let client = match managed_steam_root.as_deref() {
                 Some(path) => std::path::PathBuf::from(path),
                 None => steam::steam_root().map_err(|e| e.to_string())?,
             };
             let mut process = hidden_command(proton);
+            #[cfg(target_os = "linux")]
+            sanitize_linux_child_env(&mut process);
             process
                 .arg("waitforexitandrun")
                 .arg(&rewritten[0])
@@ -2291,6 +2411,8 @@ fn try_overlay_wrapper() -> Option<i32> {
             let (proton, compat) = proton_launcher(&appid)
                 .ok_or("could not resolve the Steam Proton runtime")?;
             let mut process = hidden_command(proton);
+            #[cfg(target_os = "linux")]
+            sanitize_linux_child_env(&mut process);
             process
                 .arg("waitforexitandrun")
                 .arg(&rewritten[0])
@@ -2300,7 +2422,10 @@ fn try_overlay_wrapper() -> Option<i32> {
                 .env("SteamGameId", &appid);
             process
         } else {
-            hidden_command(&rewritten[0])
+            let mut process = hidden_command(&rewritten[0]);
+            #[cfg(target_os = "linux")]
+            sanitize_linux_child_env(&mut process);
+            process
         };
         // Use the launcher's own directory. Steam's native launch usually
         // runs a nested executable from its own directory (e.g. Max Payne 3's
@@ -2316,34 +2441,64 @@ fn try_overlay_wrapper() -> Option<i32> {
                     &merged,
                 ))
                 .and_then(|path| std::path::Path::new(&path).parent().map(std::path::Path::to_path_buf))
+                .or_else(|| {
+                    let candidate = std::path::Path::new(&rewritten[0]).parent()?;
+                    candidate.starts_with(&merged).then(|| candidate.to_path_buf())
+                })
                 .unwrap_or_else(|| merged.clone())
         };
         overlay_log(format!("cwd={}", workdir.display()));
         process.args(&rewritten[1..]).current_dir(&workdir);
+        #[cfg(target_os = "linux")]
+        if let Some(log_path) = OVERLAY_LOG.get() {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                if let Ok(err_file) = file.try_clone() {
+                    process
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::from(file))
+                        .stderr(std::process::Stdio::from(err_file));
+                }
+            }
+        }
         if let Some(appid) = overlay.game().appid() {
             process.env("SteamAppId", appid);
             process.env("SteamGameId", appid);
         }
         overlay_log(format!("exec={}", rewritten.join(" ")));
-        // A fix that ships a launcher loader DLL must win over Wine's
-        // builtin/prefix copy. This is required for Uplay/Ubisoft Connect
-        // fixes, which otherwise start the real Ubisoft launcher.
-        let mut overrides: Vec<String> = ["uplay_r1_loader64", "uplay_r1_loader", "dbdata"]
-            .into_iter()
-            .filter(|name| overlay.game().fixes().join(format!("{name}.dll")).is_file())
-            .map(|name| format!("{name}=n,b"))
-            .collect();
-        if !overrides.is_empty() {
-            if let Some(existing) = std::env::var_os("WINEDLLOVERRIDES") {
-                overrides.extend(
-                    existing
-                        .to_string_lossy()
-                        .split(';')
-                        .filter(|part| !part.trim().is_empty())
-                        .map(str::to_owned),
-                );
+        // A fix that ships a DLL (steam_api64, uplay_r1_loader64, version, etc.)
+        // must win over Wine's builtin/prefix copy. On Windows this happens
+        // automatically from the merged folder; on Linux/Proton Wine needs
+        // WINEDLLOVERRIDES=<name>=n,b.
+        #[cfg(target_os = "linux")]
+        if let Some(value) = fixes_dll_overrides(
+            overlay.game().fixes(),
+            std::env::var_os("WINEDLLOVERRIDES").as_deref(),
+        ) {
+            process.env("WINEDLLOVERRIDES", value);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut overrides: Vec<String> = ["uplay_r1_loader64", "uplay_r1_loader", "dbdata"]
+                .into_iter()
+                .filter(|name| overlay.game().fixes().join(format!("{name}.dll")).is_file())
+                .map(|name| format!("{name}=n,b"))
+                .collect();
+            if !overrides.is_empty() {
+                if let Some(existing) = std::env::var_os("WINEDLLOVERRIDES") {
+                    overrides.extend(
+                        existing
+                            .to_string_lossy()
+                            .split(';')
+                            .filter(|part| !part.trim().is_empty())
+                            .map(str::to_owned),
+                    );
+                }
+                process.env("WINEDLLOVERRIDES", overrides.join(";"));
             }
-            process.env("WINEDLLOVERRIDES", overrides.join(";"));
         }
         // A fixes launcher may start the real game and exit immediately
         // (RDR2's Razor1911 Launcher.exe does this). Keep the union mounted
@@ -2493,7 +2648,11 @@ fn try_overlay_wrapper() -> Option<i32> {
     })();
     Some(match result {
         Ok(code) => code,
-        Err(error) => { eprintln!("SteamTron overlay wrapper: {error}"); 1 }
+        Err(error) => {
+            overlay_log(format!("error={error}"));
+            eprintln!("SteamTron overlay wrapper: {error}");
+            1
+        }
     })
 }
 
@@ -3151,7 +3310,7 @@ fn repair_game_root(root: &Path) -> Result<bool, String> {
     Ok(real.is_dir())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn fixes_have_launcher(root: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -3629,13 +3788,18 @@ fn is_mountpoint(path: &Path) -> bool {
     let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
-    let path = path.to_string_lossy();
+    let raw = path.to_string_lossy();
+    let canonical = std::fs::canonicalize(path)
+        .ok()
+        .map(|resolved| resolved.to_string_lossy().into_owned());
     mountinfo.lines().any(|line| {
         line.split(" - ")
             .next()
             .and_then(|prefix| prefix.split_whitespace().nth(4))
             .map(unescape_mountinfo)
-            .is_some_and(|value| value == path)
+            .is_some_and(|value| {
+                value == raw || canonical.as_deref().is_some_and(|resolved| value == resolved)
+            })
     })
 }
 
@@ -4292,27 +4456,29 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         }
         catalog::apply_target(&mut game, entry)?;
     }
-    #[cfg(windows)]
-    if let Some(fixes) = managed_fixes_dir(&game) {
-        if profile
-            .as_ref()
-            .map(|entry| entry.has_module("goldberg"))
-            .unwrap_or(true)
-            && dir_has_entries(&fixes)
-            && fixes_have_launcher(&fixes)
-            && !fix_tools::goldberg_applied(&game)
-            && !fix_tools::fixes_have_steam_emulator(&game)
-            && fix_tools::can_apply_goldberg(&game)
-        {
-            let title = game.title.clone();
-            eprintln!("SteamTron: applying GoldBerg for {title}");
-            fix_tools::apply_goldberg(&game.id, &|message| eprintln!("SteamTron: {message}"))
-                .map_err(|error| format!("Could not apply GoldBerg for {title}: {error}"))?;
-            let refreshed = Library::load().map_err(|error| error.to_string())?;
-            game = refreshed
-                .game(&game_id)
-                .cloned()
-                .ok_or_else(|| format!("Unknown game {game_id}"))?;
+    #[cfg(any(windows, target_os = "linux"))]
+    if game.fixes_enabled {
+        if let Some(fixes) = managed_fixes_dir(&game) {
+            if profile
+                .as_ref()
+                .map(|entry| entry.has_module("goldberg"))
+                .unwrap_or(true)
+                && dir_has_entries(&fixes)
+                && fixes_have_launcher(&fixes)
+                && !fix_tools::goldberg_applied(&game)
+                && !fix_tools::fixes_have_steam_emulator(&game)
+                && fix_tools::can_apply_goldberg(&game)
+            {
+                let title = game.title.clone();
+                eprintln!("SteamTron: applying GoldBerg for {title}");
+                fix_tools::apply_goldberg(&game.id, &|message| eprintln!("SteamTron: {message}"))
+                    .map_err(|error| format!("Could not apply GoldBerg for {title}: {error}"))?;
+                let refreshed = Library::load().map_err(|error| error.to_string())?;
+                game = refreshed
+                    .game(&game_id)
+                    .cloned()
+                    .ok_or_else(|| format!("Unknown game {game_id}"))?;
+            }
         }
     }
     if let Some(entry) = profile.as_ref() {
@@ -4416,8 +4582,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
                 game.launch.prefix_mode = "steam".into();
                 game.installation.prefix = root
                     .join("steamapps/compatdata")
-                    .join(app_id.to_string())
-                    .join("pfx");
+                    .join(app_id.to_string());
             }
         }
         root
@@ -4475,7 +4640,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
     // fuse-overlayfs, Windows with a WinFsp union mounted on a free drive.
     // The game content is never modified.
     let use_overlay =
-        fixes.as_ref().is_some_and(|path| dir_has_entries(path));
+        game.fixes_enabled && fixes.as_ref().is_some_and(|path| dir_has_entries(path));
     if !use_overlay
         && fixes
             .as_deref()
@@ -4487,6 +4652,8 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         );
     }
     let command = if use_overlay {
+        #[cfg(target_os = "linux")]
+        steamtron_overlay::check_platform_support().map_err(|error| error.to_string())?;
         let fixes_path = fixes.as_ref().expect("checked above").clone();
         let appid = game
             .metadata_app_id
@@ -4566,7 +4733,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
             .arg("--proton-path")
             .arg(&plan.program)
             .arg("--compat")
-            .arg(&game.installation.prefix);
+            .arg(steamtron_core::runtime::compat_data_path(&game.installation.prefix));
         #[cfg(target_os = "windows")]
         {
             let target_text = plan.program.display().to_string();
@@ -4625,9 +4792,20 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         // WINEDLLOVERRIDES=steam_api64=n,b and PROTON_DISABLE_LSTEAMCLIENT and
         // the game loads Proton's Steam client instead, exiting after splash.
         command.envs(&plan.environment);
+        #[cfg(target_os = "linux")]
+        if !game.launch.requires_steam
+            && fix_tools::fixes_have_steam_emulator(&game)
+            && !plan.environment.contains_key("PROTON_DISABLE_LSTEAMCLIENT")
+        {
+            command.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
+        }
         command
     } else {
-        plan.command()
+        #[allow(unused_mut)]
+        let mut command = plan.command();
+        #[cfg(target_os = "linux")]
+        sanitize_linux_child_env(&mut command);
+        command
     };
     (
         command,
@@ -9965,5 +10143,25 @@ mod uninstall_tests {
         assert!(!game.installation.confirmed);
         assert!(game.launch_targets.is_empty());
         assert!(game.setup_completed_at.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fixes_dll_overrides_collects_nested_dlls_and_preserves_existing() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixes = temp.path().join("fixes");
+        std::fs::create_dir_all(fixes.join("bin")).unwrap();
+        std::fs::create_dir_all(fixes.join(".steamtron-meta")).unwrap();
+        std::fs::write(fixes.join("steam_api64.dll"), b"dll").unwrap();
+        std::fs::write(fixes.join("bin/uplay_r1_loader64.dll"), b"dll").unwrap();
+        std::fs::write(fixes.join("lsteamclient.dll"), b"dll").unwrap();
+        std::fs::write(fixes.join(".steamtron-meta/ignored.dll"), b"dll").unwrap();
+
+        let overrides = fixes_dll_overrides(
+            &fixes,
+            Some(std::ffi::OsStr::new("steam_api64=n;winmm=n,b")),
+        )
+        .unwrap();
+        assert_eq!(overrides, "steam_api64=n;winmm=n,b;uplay_r1_loader64=n,b");
     }
 }

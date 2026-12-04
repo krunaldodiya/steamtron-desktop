@@ -63,12 +63,7 @@ impl LinuxOverlay {
         if self.mounted {
             return Ok(&self.mount_point);
         }
-        let fuse = require_tool("fuse-overlayfs")?;
-        if which("fusermount3").is_none() && which("fusermount").is_none() {
-            return Err(OverlayError::ToolMissing(
-                "fusermount3 or fusermount".into(),
-            ));
-        }
+        let fuse = check_runtime_requirements()?;
 
         self.layout.prepare()?;
         self.prepare_mount_point()?;
@@ -80,15 +75,17 @@ impl LinuxOverlay {
 
         let lower = format!(
             "{}:{}",
-            self.game.fixes().display(),
-            self.game.common().display()
+            escape_mount_option(self.game.fixes()),
+            escape_mount_option(self.game.common())
         );
         let options = format!(
             "lowerdir={lower},upperdir={},workdir={}",
-            self.layout.upper.display(),
-            self.layout.work.display()
+            escape_mount_option(&self.layout.upper),
+            escape_mount_option(&self.layout.work)
         );
-        let output = Command::new(&fuse)
+        let mut command = Command::new(&fuse);
+        sanitize_appimage_env(&mut command);
+        let output = command
             .args(["-o", &options, "-o", "nosuid,nodev"])
             .arg(&self.mount_point)
             .output()
@@ -193,8 +190,76 @@ impl Drop for LinuxOverlay {
     }
 }
 
+/// Verify that `fuse-overlayfs`, `fusermount3`/`fusermount`, and `/dev/fuse`
+/// are available for mounting the fixes overlay on Linux.
+pub fn check_platform_support() -> Result<(), OverlayError> {
+    check_runtime_requirements().map(|_| ())
+}
+
+fn check_runtime_requirements() -> Result<PathBuf, OverlayError> {
+    let fuse = require_tool("fuse-overlayfs")?;
+    if which("fusermount3").is_none() && which("fusermount").is_none() {
+        return Err(OverlayError::ToolMissing(
+            "fusermount3 or fusermount (install fuse3)".into(),
+        ));
+    }
+    if !Path::new("/dev/fuse").exists() {
+        return Err(OverlayError::MountFailed(
+            "/dev/fuse is missing; FUSE kernel support is required".into(),
+        ));
+    }
+    Ok(fuse)
+}
+
+fn escape_mount_option(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | ':' | ',') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn sanitize_appimage_env(command: &mut Command) {
+    let Some(appdir) = std::env::var_os("APPDIR") else {
+        return;
+    };
+    let appdir_path = PathBuf::from(&appdir);
+    if let Some(ld_path) = std::env::var_os("LD_LIBRARY_PATH") {
+        let kept: Vec<PathBuf> = std::env::split_paths(&ld_path)
+            .filter(|entry| !entry.starts_with(&appdir_path))
+            .collect();
+        if kept.is_empty() {
+            command.env_remove("LD_LIBRARY_PATH");
+        } else if let Ok(joined) = std::env::join_paths(kept) {
+            command.env("LD_LIBRARY_PATH", joined);
+        }
+    }
+    for var in [
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "GIO_EXTRA_MODULES",
+        "GTK_PATH",
+        "GDK_PIXBUF_MODULE_FILE",
+        "QT_PLUGIN_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            if Path::new(&value).starts_with(&appdir_path) {
+                command.env_remove(var);
+            }
+        }
+    }
+}
+
 fn require_tool(name: &str) -> Result<PathBuf, OverlayError> {
-    which(name).ok_or_else(|| OverlayError::ToolMissing(name.into()))
+    which(name).ok_or_else(|| {
+        OverlayError::ToolMissing(format!(
+            "{name} (install the {name} package on your Linux distribution)"
+        ))
+    })
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -208,13 +273,18 @@ fn is_mountpoint(path: &Path) -> bool {
     let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
-    let path = path.to_string_lossy();
+    let raw = path.to_string_lossy();
+    let canonical = fs::canonicalize(path)
+        .ok()
+        .map(|resolved| resolved.to_string_lossy().into_owned());
     mountinfo.lines().any(|line| {
         line.split(" - ")
             .next()
             .and_then(|prefix| prefix.split_whitespace().nth(4))
             .map(unescape_mountinfo)
-            .is_some_and(|value| value == path)
+            .is_some_and(|value| {
+                value == raw || canonical.as_deref().is_some_and(|resolved| value == resolved)
+            })
     })
 }
 
@@ -246,7 +316,9 @@ fn unmount_path(path: &Path) -> Result<(), OverlayError> {
         let Some(binary) = which(tool) else {
             continue;
         };
-        let status = Command::new(binary)
+        let mut command = Command::new(&binary);
+        sanitize_appimage_env(&mut command);
+        let status = command
             .args(["-u", &path.to_string_lossy()])
             .status()
             .map_err(|error| OverlayError::io(path, error))?;
@@ -254,7 +326,9 @@ fn unmount_path(path: &Path) -> Result<(), OverlayError> {
             return Ok(());
         }
         last_error = format!("{tool} exited with {status}");
-        let status = Command::new(tool)
+        let mut lazy = Command::new(&binary);
+        sanitize_appimage_env(&mut lazy);
+        let status = lazy
             .args(["-uz", &path.to_string_lossy()])
             .status();
         if status.is_ok_and(|status| status.success()) {

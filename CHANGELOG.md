@@ -1,3 +1,28 @@
+## [0.1.79] - 2026-12-04
+
+### Added
+
+- Linux managed games now use the hidden two-root launch layout
+  (`common/<Game>` for content, `common/.steamtron-junction/<Game>` symlink
+  while idle and `fuse-overlayfs` mount during Play), matching Windows.
+- Added `fuse-overlayfs` to the Linux `.deb` package dependencies and an
+  upfront FUSE/overlay preflight check before launching overlay games.
+
+### Fixed
+
+- Preserved `game.launch.environment` (such as `PROTON_DISABLE_LSTEAMCLIENT`
+  and `WINEDLLOVERRIDES`) in `managed_launch_plan` on Linux and normalized
+  trailing `/pfx` paths for `STEAM_COMPAT_DATA_PATH`.
+- Enabled automatic GoldBerg application on Linux when a fixes pack has a
+  launcher fix without a Steam emulator, while keeping fixes and the overlay
+  strictly optional when disabled or empty (`fixes_enabled`).
+- Scanned `fixes/` recursively for DLL overrides (`WINEDLLOVERRIDES=<dll>=n,b`)
+  on Linux, redirected Proton/game output and wrapper errors to the per-game
+  play log, sanitized AppImage library env vars for child tools, and resolved
+  symlinked ancestors in overlay path rewriting and mountpoint detection.
+- Preferred the on-disk folder name under `common/` for linked games in
+  `game_layout` and guarded missing Fixes tab buttons in the UI.
+
 ## [0.1.78] - 2026-11-26
 
 ### Changed

@@ -13,13 +13,18 @@ use uuid::Uuid;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::LinuxOverlay;
+pub use linux::{LinuxOverlay, check_platform_support};
 
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "windows")]
 pub use windows::WindowsOverlay;
+
+#[cfg(not(target_os = "linux"))]
+pub fn check_platform_support() -> Result<(), OverlayError> {
+    Ok(())
+}
 
 #[cfg(target_os = "linux")]
 pub type PlatformOverlay = LinuxOverlay;
@@ -148,15 +153,54 @@ impl OverlayGame {
     /// needs the merged view so the game content and every other fix are
     /// visible while it runs.
     pub fn rewrite_arg(&self, value: &str, merged: &Path) -> String {
-        rewrite_under(value, &self.common, merged)
+        if let Some(rewritten) = rewrite_under(value, &self.common, merged)
             .or_else(|| rewrite_under(value, &self.fixes, merged))
-            .unwrap_or_else(|| value.to_owned())
+        {
+            return rewritten;
+        }
+        #[cfg(unix)]
+        if let Some(canonical) = canonicalize_existing_prefix(Path::new(value)) {
+            let text = canonical.to_string_lossy();
+            if let Some(rewritten) = rewrite_under(&text, &self.common, merged)
+                .or_else(|| rewrite_under(&text, &self.fixes, merged))
+            {
+                return rewritten;
+            }
+        }
+        value.to_owned()
     }
 
     /// Rewrite a working directory if it is inside the game root or fixes.
     pub fn rewrite_cwd(&self, cwd: &Path, merged: &Path) -> PathBuf {
         PathBuf::from(self.rewrite_arg(&cwd.to_string_lossy(), merged))
     }
+}
+
+#[cfg(unix)]
+fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut missing = Vec::new();
+    let mut current = path;
+    while let Some(name) = current.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            return None;
+        };
+        if let Ok(canonical) = fs::canonicalize(parent) {
+            let mut result = canonical;
+            for component in missing.into_iter().rev() {
+                result.push(component);
+            }
+            return Some(result);
+        }
+        current = parent;
+    }
+    None
 }
 
 fn rewrite_under(value: &str, root: &Path, merged: &Path) -> Option<String> {
@@ -376,6 +420,31 @@ mod rewrite_unix_tests {
                 merged
             ),
             "/mnt/library/steamtronapps/fixes/Red Dead Redemption 2 Backup/Launcher.exe"
+        );
+    }
+
+    #[test]
+    fn rewrite_arg_resolves_symlinked_ancestors_to_merged() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_root = temp.path().join("real");
+        let common = real_root.join("common/Sample");
+        let fixes = real_root.join("fixes/Sample");
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(&fixes).unwrap();
+        fs::write(fixes.join("Launcher.exe"), b"MZ").unwrap();
+
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&real_root, &alias).unwrap();
+
+        let game = OverlayGame::new(&common, &fixes, Some("42")).unwrap();
+        let merged = temp.path().join("merged");
+        assert_eq!(
+            game.rewrite_arg(&alias.join("fixes/Sample/Launcher.exe").to_string_lossy(), &merged),
+            merged.join("Launcher.exe").to_string_lossy()
+        );
+        assert_eq!(
+            game.rewrite_arg(&alias.join("fixes/Sample/sub").to_string_lossy(), &merged),
+            merged.join("sub").to_string_lossy()
         );
     }
 }

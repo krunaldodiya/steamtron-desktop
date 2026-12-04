@@ -143,6 +143,22 @@ pub fn managed_launch_plan(
     })
 }
 
+/// Normalize a prefix path for `STEAM_COMPAT_DATA_PATH`.
+///
+/// Steam-mode prefixes are sometimes stored pointing at the inner `pfx`
+/// directory (`.../compatdata/<appid>/pfx`), while Proton expects the parent
+/// compatdata root and appends `pfx` itself.
+pub fn compat_data_path(prefix: &Path) -> PathBuf {
+    if prefix.file_name().and_then(|name| name.to_str()) == Some("pfx") {
+        if let Some(parent) = prefix.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    prefix.to_path_buf()
+}
+
 /// Plan a Steam-free Proton launch for one managed game.
 #[cfg(not(target_os = "windows"))]
 pub fn managed_launch_plan(
@@ -181,8 +197,9 @@ pub fn managed_launch_plan(
     {
         return Err(RuntimeError::MissingRuntime("Steam installation"));
     }
-    fs::create_dir_all(prefix).map_err(|error| RuntimeError::Io {
-        path: prefix.clone(),
+    let compat_path = compat_data_path(prefix);
+    fs::create_dir_all(&compat_path).map_err(|error| RuntimeError::Io {
+        path: compat_path.clone(),
         source: error,
     })?;
 
@@ -192,10 +209,10 @@ pub fn managed_launch_plan(
     ];
     arguments.extend(combined_launch_arguments(game, target));
 
-    let mut environment = BTreeMap::new();
+    let mut environment = game.launch.environment.clone();
     environment.insert(
         "STEAM_COMPAT_DATA_PATH".into(),
-        prefix.display().to_string(),
+        compat_path.display().to_string(),
     );
     environment.insert(
         "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
@@ -408,6 +425,41 @@ mod tests {
         );
         assert_eq!(plan.environment.get("SteamAppId").unwrap(), "42");
         assert!(prefix.is_dir(), "the prefix is created before launch");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn preserves_game_environment_and_normalizes_pfx_compatdata() {
+        let temp = tempfile::tempdir().unwrap();
+        let proton = temp.path().join("proton");
+        fs::write(&proton, b"#!/bin/sh\n").unwrap();
+        let root = temp.path().join("common/Sample");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Sample.exe"), b"MZ").unwrap();
+        let compat = temp.path().join("compatdata/42");
+        let pfx = compat.join("pfx");
+        let mut sample = game(&root, &proton, &pfx);
+        sample
+            .launch
+            .environment
+            .insert("PROTON_DISABLE_LSTEAMCLIENT".into(), "1".into());
+        sample
+            .launch
+            .environment
+            .insert("WINEDLLOVERRIDES".into(), "steam_api64=n,b".into());
+        let plan = managed_launch_plan(&sample, primary_target(&sample).unwrap(), temp.path()).unwrap();
+        assert_eq!(
+            plan.environment.get("PROTON_DISABLE_LSTEAMCLIENT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            plan.environment.get("WINEDLLOVERRIDES").map(String::as_str),
+            Some("steam_api64=n,b")
+        );
+        assert_eq!(
+            plan.environment.get("STEAM_COMPAT_DATA_PATH").unwrap(),
+            &compat.display().to_string()
+        );
     }
 
     #[test]

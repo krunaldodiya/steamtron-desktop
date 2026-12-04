@@ -2395,11 +2395,13 @@ function openManagedGameOptions(game) {
           }
         }
       };
-      pane.querySelector("#fix-import").onclick = () => runTransfer("fixes-import", async () => {
+      const fixImport = pane.querySelector("#fix-import");
+      if (fixImport) fixImport.onclick = () => runTransfer("fixes-import", async () => {
         const result = await invoke("install_managed_fixes", { gameId: game.id, path: null });
         return result || { files: [] };
       }, (result) => `Installed ${result.files?.length || 0} fix file${result.files?.length === 1 ? "" : "s"}`);
-      pane.querySelector("#fix-export").onclick = () => runTransfer("fixes-export", async () => {
+      const fixExport = pane.querySelector("#fix-export");
+      if (fixExport) fixExport.onclick = () => runTransfer("fixes-export", async () => {
         const path = await invoke("export_managed_fixes", { gameId: game.id, path: null });
         return path;
       }, (path) => `Exported to ${path}`);
@@ -2413,12 +2415,14 @@ function openManagedGameOptions(game) {
           catch (error) { cancelledInline.delete(`${operation}:${game.id}`); showToast(String(error), true); }
         };
       }
-      pane.querySelector("#fix-open").onclick = async () => {
+      const fixOpen = pane.querySelector("#fix-open");
+      if (fixOpen) fixOpen.onclick = async () => {
         if (!status.path) return;
         try { await invoke("open_path", { path: status.path }); }
         catch (error) { showToast(String(error), true); }
       };
-      pane.querySelector("#fix-remove").onclick = async (event) => {
+      const fixRemove = pane.querySelector("#fix-remove");
+      if (fixRemove) fixRemove.onclick = async (event) => {
         if (!(await confirmDialog({ title: "Remove fixes", message: "Remove all fixes for this game? Files are deleted from the fixes folder; installed game files are unchanged.", confirmLabel: "Remove", danger: true }))) return;
         void run(event.currentTarget, () => invoke("remove_managed_fixes", { gameId: game.id }),
           (result) => `Removed ${result.files} fix file${result.files === 1 ? "" : "s"}`);
@@ -2431,22 +2435,27 @@ function openManagedGameOptions(game) {
             (result) => `Applied ${result.applied?.length || 0} module${result.applied?.length === 1 ? "" : "s"}`);
         };
       }
-      pane.querySelector("#fix-realpath-restore").onclick = async (event) => {
+      const realpathRestore = pane.querySelector("#fix-realpath-restore");
+      if (realpathRestore) realpathRestore.onclick = async (event) => {
         if (!(await confirmDialog({ title: "Remove overlay layout", message: "Remove the hidden launch folder and overlay record? The installed game files stay in their normal folder. Stop the game first. Fixes are not changed.", confirmLabel: "Remove", danger: true }))) return;
         void run(event.currentTarget, () => invoke("restore_managed_real_path", { gameId: game.id }), "Overlay layout removed");
       };
-      pane.querySelector("#fix-goldberg-apply").onclick = (event) => {
+      const goldbergApply = pane.querySelector("#fix-goldberg-apply");
+      if (goldbergApply) goldbergApply.onclick = (event) => {
         showToast("Applying GoldBerg — first use downloads the emulator assets.");
         void run(event.currentTarget, () => invoke("apply_managed_goldberg", { gameId: game.id }), "GoldBerg applied");
       };
-      pane.querySelector("#fix-goldberg-remove").onclick = (event) => run(event.currentTarget,
+      const goldbergRemove = pane.querySelector("#fix-goldberg-remove");
+      if (goldbergRemove) goldbergRemove.onclick = (event) => run(event.currentTarget,
         () => invoke("remove_managed_goldberg", { gameId: game.id }), "GoldBerg removed");
-      pane.querySelector("#fix-steamless-apply").onclick = (event) => {
+      const steamlessApply = pane.querySelector("#fix-steamless-apply");
+      if (steamlessApply) steamlessApply.onclick = (event) => {
         showToast("Applying Steamless…");
         void run(event.currentTarget, () => invoke("apply_managed_steamless", { gameId: game.id }),
           (result) => result.message || "Steamless applied");
       };
-      pane.querySelector("#fix-steamless-remove").onclick = (event) => run(event.currentTarget,
+      const steamlessRemove = pane.querySelector("#fix-steamless-remove");
+      if (steamlessRemove) steamlessRemove.onclick = (event) => run(event.currentTarget,
         () => invoke("remove_managed_steamless", { gameId: game.id }), "Steamless removed");
     };
     void renderFixesTab();
