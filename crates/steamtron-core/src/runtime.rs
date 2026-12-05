@@ -159,6 +159,228 @@ pub fn compat_data_path(prefix: &Path) -> PathBuf {
     prefix.to_path_buf()
 }
 
+/// Resolve the Proton directory expected by `umu-run`'s `PROTONPATH`.
+pub fn proton_dir(proton: &Path) -> PathBuf {
+    if proton.is_dir() {
+        return proton.to_path_buf();
+    }
+    if proton.file_name().and_then(|name| name.to_str()) == Some("proton") || proton.is_file() {
+        if let Some(parent) = proton.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    proton.to_path_buf()
+}
+
+/// Resolve the compatdata root directory expected by `umu-run`'s `WINEPREFIX`.
+///
+/// `umu-run`'s `setup_pfx` treats `WINEPREFIX` as `compat_path` and looks for
+/// `pfx/` inside it. Passing `.../pfx` instead causes `umu-run` to look for
+/// `.../pfx/pfx` and fail when symlinking `.` on filesystems like `ntfs3`.
+pub fn wine_prefix_path(prefix: &Path) -> PathBuf {
+    compat_data_path(prefix)
+}
+
+#[cfg(unix)]
+fn current_unix_username() -> Option<String> {
+    unsafe {
+        let pwd = libc::getpwuid(libc::geteuid());
+        if !pwd.is_null() && !(*pwd).pw_name.is_null() {
+            if let Ok(name) = std::ffi::CStr::from_ptr((*pwd).pw_name).to_str() {
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    std::env::var("USER")
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(unix)]
+fn ensure_symlink_or_dir(link: &Path, target: &str) -> std::io::Result<()> {
+    if link.exists() || fs::symlink_metadata(link).is_ok() {
+        return Ok(());
+    }
+    if std::os::unix::fs::symlink(target, link).is_ok() {
+        return Ok(());
+    }
+    // Non-POSIX mounts such as Linux `ntfs3` reject relative symlinks with
+    // ENOENT; creating a real directory satisfies `umu_run.setup_pfx`.
+    fs::create_dir_all(link)
+}
+
+/// Prepare `compat_path` so `umu_run.setup_pfx` works on POSIX and NTFS mounts.
+///
+/// On `ntfs3` drives shared with Windows, `umu-run`'s relative symlinks
+/// (`pfx -> .` and `users/<user> -> steamuser`) fail with `ENOENT`. Ensuring
+/// `pfx/` and both user directories exist avoids `umu_run.setup_pfx` failing
+/// on symlink creation while keeping Wine/Proton prefix data in `pfx/`.
+#[cfg(not(target_os = "windows"))]
+pub fn prepare_umu_prefix(compat_path: &Path) -> Result<(), RuntimeError> {
+    let io_err = |path: &Path, source: std::io::Error| RuntimeError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    fs::create_dir_all(compat_path).map_err(|error| io_err(compat_path, error))?;
+    let pfx = compat_path.join("pfx");
+    // Preserve flat Wine prefixes (`drive_c` directly inside `compat_path`)
+    // when they live on POSIX filesystems where `umu-run` manages `pfx -> .`.
+    if !pfx.exists() && compat_path.join("drive_c").is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(&pfx).map_err(|error| io_err(&pfx, error))?;
+    #[cfg(unix)]
+    {
+        let users_dir = pfx.join("drive_c").join("users");
+        let steamuser = users_dir.join("steamuser");
+        let unixuser = current_unix_username();
+        let wineuser = unixuser
+            .as_deref()
+            .filter(|name| *name != "steamuser")
+            .map(|name| users_dir.join(name));
+        let wineuser_exists = wineuser.as_ref().is_some_and(|path| path.is_dir());
+        if !steamuser.is_dir() && !wineuser_exists {
+            fs::create_dir_all(&steamuser).map_err(|error| io_err(&steamuser, error))?;
+        }
+        if let (Some(name), Some(user_dir)) = (unixuser.as_deref(), wineuser.as_ref()) {
+            if steamuser.is_dir() && !user_dir.exists() {
+                ensure_symlink_or_dir(user_dir, "steamuser")
+                    .map_err(|error| io_err(user_dir, error))?;
+            } else if user_dir.is_dir() && !steamuser.exists() {
+                ensure_symlink_or_dir(&steamuser, name)
+                    .map_err(|error| io_err(&steamuser, error))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build the UMU `GAMEID` identifier used for `umu-database` / `protonfixes`.
+pub fn umu_game_id(game: &Game) -> String {
+    match game.metadata_app_id {
+        Some(app_id) => format!("umu-{app_id}"),
+        // Use a `umu-` prefixed default rather than `"0"` because ProtonFixes
+        // splits `GAMEID` on `-` and indexes the second token unconditionally.
+        None => "umu-default".to_owned(),
+    }
+}
+
+/// Append read-write directories to `PRESSURE_VESSEL_FILESYSTEMS_RW`.
+pub fn merge_pressure_vessel_rw(existing: Option<&str>, paths: &[&Path]) -> Option<String> {
+    let mut entries = Vec::new();
+    if let Some(raw) = existing {
+        for part in raw.split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !entries.iter().any(|entry| entry == trimmed) {
+                entries.push(trimmed.to_owned());
+            }
+        }
+    }
+    for path in paths {
+        let text = path.display().to_string();
+        if !text.is_empty() && !entries.iter().any(|entry| entry == &text) {
+            entries.push(text);
+        }
+    }
+    (!entries.is_empty()).then(|| entries.join(":"))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Locate an installed `umu-run` executable from override, managed tools, or `PATH`.
+#[cfg(not(target_os = "windows"))]
+pub fn find_umu_run() -> Option<PathBuf> {
+    if let Some(override_path) = std::env::var_os("STEAMTRON_UMU_RUN") {
+        let candidate = PathBuf::from(override_path);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    let managed = crate::paths::layout().umu_run();
+    if is_executable_file(&managed) {
+        return Some(managed);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path_var) {
+            let candidate = directory.join("umu-run");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Populate `umu-run` container, runtime, and database lookup environment keys.
+#[cfg(not(target_os = "windows"))]
+pub fn apply_umu_environment(
+    environment: &mut BTreeMap<String, String>,
+    game: &Game,
+    proton: &Path,
+    rw_paths: &[&Path],
+) -> Result<PathBuf, RuntimeError> {
+    let steam_mode = game.launch.prefix_mode == "steam";
+    let wine_prefix = wine_prefix_path(&game.installation.prefix);
+    prepare_umu_prefix(&wine_prefix)?;
+    environment.insert(
+        "PROTONPATH".into(),
+        proton_dir(proton).display().to_string(),
+    );
+    environment.insert("WINEPREFIX".into(), wine_prefix.display().to_string());
+    environment
+        .entry("PROTON_VERB".into())
+        .or_insert_with(|| "waitforexitandrun".into());
+    environment
+        .entry("GAMEID".into())
+        .or_insert_with(|| umu_game_id(game));
+    if game.metadata_app_id.is_some() || steam_mode {
+        environment
+            .entry("STORE".into())
+            .or_insert_with(|| "steam".into());
+    }
+    environment
+        .entry("UMU_LOG".into())
+        .or_insert_with(|| "1".into());
+    let existing_rw = environment.get("PRESSURE_VESSEL_FILESYSTEMS_RW").cloned();
+    if let Some(merged_rw) = merge_pressure_vessel_rw(existing_rw.as_deref(), rw_paths) {
+        environment.insert("PRESSURE_VESSEL_FILESYSTEMS_RW".into(), merged_rw);
+    }
+    Ok(wine_prefix)
+}
+
+/// Plan a `umu-run` containerized Proton launch for one managed game.
+#[cfg(not(target_os = "windows"))]
+pub fn managed_umu_launch_plan(
+    game: &Game,
+    target: &LaunchTarget,
+    steam_root: &Path,
+    umu_run: &Path,
+) -> Result<LaunchPlan, RuntimeError> {
+    let mut plan = managed_launch_plan(game, target, steam_root)?;
+    let root = game.installation.root.as_path();
+    apply_umu_environment(&mut plan.environment, game, &plan.program, &[root])?;
+    plan.program = umu_run.to_path_buf();
+    if plan.arguments.first().map(String::as_str) == Some("waitforexitandrun") {
+        plan.arguments.remove(0);
+    }
+    Ok(plan)
+}
+
 /// Plan a Steam-free Proton launch for one managed game.
 #[cfg(not(target_os = "windows"))]
 pub fn managed_launch_plan(
@@ -543,5 +765,54 @@ mod tests {
         assert_eq!(primary_target(&game).unwrap().id, "t2");
         game.launch_targets[1].primary = false;
         assert_eq!(primary_target(&game).unwrap().id, "t1");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn umu_launch_plan_sets_protonpath_wineprefix_and_gameid() {
+        let temp = tempfile::tempdir().unwrap();
+        let proton_root = temp.path().join("GE-Proton11-16");
+        fs::create_dir_all(&proton_root).unwrap();
+        let proton = proton_root.join("proton");
+        fs::write(&proton, b"#!/bin/sh\n").unwrap();
+        let umu = temp.path().join("umu-run");
+        fs::write(&umu, b"#!/bin/sh\n").unwrap();
+        let root = temp.path().join("common/Sample");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Sample.exe"), b"MZ").unwrap();
+        let prefix = temp.path().join("compatdata/Sample");
+        fs::create_dir_all(prefix.join("pfx")).unwrap();
+        let mut sample = game(&root, &proton, &prefix);
+        sample.launch.environment.insert("PRESSURE_VESSEL_FILESYSTEMS_RW".into(), "/custom".into());
+
+        let plan = managed_umu_launch_plan(&sample, primary_target(&sample).unwrap(), temp.path(), &umu).unwrap();
+        assert_eq!(plan.program, umu);
+        assert_eq!(
+            plan.arguments,
+            vec![
+                root.join("Sample.exe").display().to_string(),
+                "-windowed".to_owned(),
+            ]
+        );
+        assert_eq!(
+            plan.environment.get("PROTONPATH").map(String::as_str),
+            Some(proton_root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            plan.environment.get("WINEPREFIX").map(String::as_str),
+            Some(prefix.to_string_lossy().as_ref())
+        );
+        assert!(prefix.join("pfx").is_dir(), "pfx dir must be prepared for umu-run");
+        assert!(
+            prefix.join("pfx/drive_c/users/steamuser").is_dir(),
+            "steamuser directory must exist before umu setup_pfx"
+        );
+        assert_eq!(plan.environment.get("GAMEID").map(String::as_str), Some("umu-42"));
+        assert_eq!(plan.environment.get("STORE").map(String::as_str), Some("steam"));
+        assert_eq!(plan.environment.get("PROTON_VERB").map(String::as_str), Some("waitforexitandrun"));
+        assert_eq!(
+            plan.environment.get("PRESSURE_VESSEL_FILESYSTEMS_RW").map(String::as_str),
+            Some(format!("/custom:{}", root.display()).as_str())
+        );
     }
 }

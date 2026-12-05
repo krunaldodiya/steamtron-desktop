@@ -16,6 +16,7 @@ mod process_tree;
 mod proton_sources;
 #[cfg(target_os = "windows")]
 mod runtimes;
+mod umu;
 
 use serde::Serialize;
 use tauri::Manager;
@@ -1313,6 +1314,7 @@ fn pick_launch_executable(appid: String) -> Result<Option<String>, String> {
         .set_title("Choose launch executable")
         .set_directory(&game.common)
         .add_filter("Windows executable", &["exe"])
+        .add_filter("All files", &["*"])
         .pick_file()
     else {
         return Ok(None);
@@ -2333,6 +2335,7 @@ fn try_overlay_wrapper() -> Option<i32> {
     let mut use_proton = false;
     let mut target_id = None;
     let mut proton_path = None;
+    let mut umu_run = None;
     let mut compat = None;
     let mut managed_cwd = None;
     let mut managed_steam_root = None;
@@ -2350,6 +2353,7 @@ fn try_overlay_wrapper() -> Option<i32> {
             "--proton" => { use_proton = true; index += 1; }
             "--target-id" => { target_id = args.get(index + 1).cloned(); index += 2; }
             "--proton-path" => { proton_path = args.get(index + 1).cloned(); managed = true; index += 2; }
+            "--umu-run" => { umu_run = args.get(index + 1).cloned(); index += 2; }
             "--compat" => { compat = args.get(index + 1).cloned(); index += 2; }
             "--cwd" => { managed_cwd = args.get(index + 1).cloned(); managed = true; index += 2; }
             "--steam-root" => { managed_steam_root = args.get(index + 1).cloned(); index += 2; }
@@ -2506,17 +2510,67 @@ fn try_overlay_wrapper() -> Option<i32> {
                 Some(path) => std::path::PathBuf::from(path),
                 None => steam::steam_root().map_err(|e| e.to_string())?,
             };
-            let mut process = hidden_command(proton);
-            #[cfg(target_os = "linux")]
-            sanitize_linux_child_env(&mut process);
-            process
-                .arg("waitforexitandrun")
-                .arg(&rewritten[0])
-                .env("STEAM_COMPAT_DATA_PATH", compat)
-                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
-                .env("SteamAppId", &appid)
-                .env("SteamGameId", &appid);
-            process
+            #[cfg(not(target_os = "windows"))]
+            if let Some(umu) = umu_run.as_deref() {
+                let wine_prefix = std::env::var_os("WINEPREFIX")
+                    .map(std::path::PathBuf::from)
+                    .filter(|value| !value.as_os_str().is_empty())
+                    .map(|value| steamtron_core::runtime::wine_prefix_path(&value))
+                    .unwrap_or_else(|| steamtron_core::runtime::wine_prefix_path(&compat));
+                steamtron_core::runtime::prepare_umu_prefix(&wine_prefix)
+                    .map_err(|error| error.to_string())?;
+                let proton_dir = steamtron_core::runtime::proton_dir(Path::new(proton));
+                let mut process = hidden_command(umu);
+                #[cfg(target_os = "linux")]
+                sanitize_linux_child_env(&mut process);
+                let existing_rw = std::env::var("PRESSURE_VESSEL_FILESYSTEMS_RW").ok();
+                if let Some(merged_rw) = steamtron_core::runtime::merge_pressure_vessel_rw(
+                    existing_rw.as_deref(),
+                    &[&merged, overlay.game().common(), overlay.game().fixes()],
+                ) {
+                    process.env("PRESSURE_VESSEL_FILESYSTEMS_RW", merged_rw);
+                }
+                overlay_log(format!(
+                    "runtime=umu-run umu={umu} proton={} wineprefix={}",
+                    proton_dir.display(),
+                    wine_prefix.display()
+                ));
+                process
+                    .arg(&rewritten[0])
+                    .env("PROTONPATH", proton_dir)
+                    .env("WINEPREFIX", wine_prefix)
+                    .env("STEAM_COMPAT_DATA_PATH", compat)
+                    .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
+                    .env("PROTON_VERB", "waitforexitandrun")
+                    .env("SteamAppId", &appid)
+                    .env("SteamGameId", &appid);
+                process
+            } else {
+                let mut process = hidden_command(proton);
+                #[cfg(target_os = "linux")]
+                sanitize_linux_child_env(&mut process);
+                process
+                    .arg("waitforexitandrun")
+                    .arg(&rewritten[0])
+                    .env("STEAM_COMPAT_DATA_PATH", compat)
+                    .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
+                    .env("SteamAppId", &appid)
+                    .env("SteamGameId", &appid);
+                process
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = &umu_run;
+                let mut process = hidden_command(proton);
+                process
+                    .arg("waitforexitandrun")
+                    .arg(&rewritten[0])
+                    .env("STEAM_COMPAT_DATA_PATH", compat)
+                    .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
+                    .env("SteamAppId", &appid)
+                    .env("SteamGameId", &appid);
+                process
+            }
         } else if use_proton {
             let (proton, compat) = proton_launcher(&appid)
                 .ok_or("could not resolve the Steam Proton runtime")?;
@@ -4714,7 +4768,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         .try_clone()
         .map_err(|error| format!("{}: {error}", log.display()))?;
 
-    let (mut command, mode, program, arguments, overlay, fixes, launch_cwd) = {
+    let (mut command, mode, program, proton_for_hook, arguments, overlay, fixes, launch_cwd) = {
     let target = primary_target(&game)
         .cloned()
         .ok_or_else(|| "This game has no launch target yet.".to_string())?;
@@ -4743,8 +4797,9 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
             game.installation.root.display()
         );
     }
-    let plan = managed_launch_plan(&game, &target, &client_root)
+    let mut plan = managed_launch_plan(&game, &target, &client_root)
         .map_err(|error| error.to_string())?;
+    let proton_for_hook = plan.program.clone();
     let fixes = managed_fixes_dir(&game);
     // Both platforms layer fixes over the untouched install: Linux with
     // fuse-overlayfs, Windows with a WinFsp union mounted on a free drive.
@@ -4761,6 +4816,40 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
                 .into(),
         );
     }
+    #[cfg(not(target_os = "windows"))]
+    let umu_run: Option<PathBuf> = {
+        use std::io::Write;
+        match steamtron_core::runtime::find_umu_run().map(Ok).unwrap_or_else(umu::ensure_installed) {
+            Ok(umu_path) => {
+                let mut rw_paths: Vec<&Path> = vec![game.installation.root.as_path()];
+                if use_overlay {
+                    if let Some(fixes_dir) = fixes.as_ref() {
+                        rw_paths.push(fixes_dir.as_path());
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(layout) = real_path.as_ref() {
+                    rw_paths.push(layout.launch.as_path());
+                    rw_paths.push(layout.content.as_path());
+                }
+                steamtron_core::runtime::apply_umu_environment(
+                    &mut plan.environment,
+                    &game,
+                    &plan.program,
+                    &rw_paths,
+                )
+                .map_err(|error| error.to_string())?;
+                Some(umu_path)
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    &stdout,
+                    "SteamTron: umu-run unavailable ({error}); falling back to direct Proton launch."
+                );
+                None
+            }
+        }
+    };
     let command = if use_overlay {
         #[cfg(target_os = "linux")]
         steamtron_overlay::check_platform_support().map_err(|error| error.to_string())?;
@@ -4839,11 +4928,16 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         // Linux hands the merged executable to Proton; Windows runs the
         // merged executable directly, so it must not pass --proton-path.
         #[cfg(not(target_os = "windows"))]
-        command
-            .arg("--proton-path")
-            .arg(&plan.program)
-            .arg("--compat")
-            .arg(steamtron_core::runtime::compat_data_path(&game.installation.prefix));
+        {
+            command
+                .arg("--proton-path")
+                .arg(&plan.program)
+                .arg("--compat")
+                .arg(steamtron_core::runtime::compat_data_path(&game.installation.prefix));
+            if let Some(umu_path) = umu_run.as_ref() {
+                command.arg("--umu-run").arg(umu_path);
+            }
+        }
         #[cfg(target_os = "windows")]
         {
             let target_text = plan.program.display().to_string();
@@ -4911,7 +5005,23 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         }
         command
     } else {
-        #[allow(unused_mut)]
+        #[cfg(not(target_os = "windows"))]
+        let mut command = if let Some(umu_path) = umu_run.as_ref() {
+            let mut command = hidden_command(umu_path);
+            let umu_args: Vec<&str> = if plan.arguments.first().map(String::as_str) == Some("waitforexitandrun") {
+                plan.arguments.iter().skip(1).map(String::as_str).collect()
+            } else {
+                plan.arguments.iter().map(String::as_str).collect()
+            };
+            command
+                .args(umu_args)
+                .current_dir(&plan.cwd)
+                .envs(&plan.environment);
+            command
+        } else {
+            plan.command()
+        };
+        #[cfg(target_os = "windows")]
         let mut command = plan.command();
         #[cfg(target_os = "linux")]
         {
@@ -4933,10 +5043,18 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         }
         command
     };
+    #[cfg(target_os = "windows")]
+    let (launch_mode, launch_program) = ("native", plan.program.display().to_string());
+    #[cfg(not(target_os = "windows"))]
+    let (launch_mode, launch_program) = match umu_run.as_ref() {
+        Some(umu_path) => ("umu", umu_path.display().to_string()),
+        None => ("proton", plan.program.display().to_string()),
+    };
     (
         command,
-        if cfg!(target_os = "windows") { "native" } else { "proton" },
-        plan.program.display().to_string(),
+        launch_mode,
+        launch_program,
+        proton_for_hook,
         plan.arguments,
         use_overlay,
         fixes,
@@ -4975,7 +5093,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         command.process_group(0);
     }
     command.env("STEAMTRON_GAME_ID", &game.id);
-    steamtron_core::prelaunch::run(&game, std::path::Path::new(&program), &stdout)?;
+    steamtron_core::prelaunch::run(&game, &proton_for_hook, &stdout)?;
     #[cfg(not(windows))]
     let _ = &launch_cwd;
     #[cfg(windows)]
@@ -5405,6 +5523,8 @@ fn pick_managed_executable(
     let Some(path) = rfd::FileDialog::new()
         .set_title("Choose game launcher")
         .set_directory(directory)
+        .add_filter("Windows executable", &["exe"])
+        .add_filter("All files", &["*"])
         .pick_file()
     else {
         return Ok(None);
@@ -6211,6 +6331,19 @@ fn proton_runners_json() -> serde_json::Value {
         "runners": detected,
         "default": settings.default_proton,
     })
+}
+
+#[tauri::command]
+fn umu_launcher_status() -> umu::UmuStatus {
+    umu::status()
+}
+
+#[tauri::command]
+async fn install_umu_launcher() -> Result<umu::UmuStatus, String> {
+    require_auth()?;
+    tauri::async_runtime::spawn_blocking(umu::install_latest)
+        .await
+        .map_err(|error| format!("UMU install task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -9847,6 +9980,8 @@ fn main() {
             diagnostics_summary,
             clear_diagnostics,
             proton_runners,
+            umu_launcher_status,
+            install_umu_launcher,
             proton_source_releases,
             install_proton_release,
             proton_install_states,

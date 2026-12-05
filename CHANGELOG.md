@@ -1,3 +1,28 @@
+## [0.1.81] - 2026-12-05
+
+### Added
+
+- Linux managed launches (`play_managed` and `steamtron-overlay managed play`)
+  now run Proton through `umu-run` (`Open-Wine-Components/umu-launcher`)
+  for Steam Linux Runtime containerization and `umu-database` / `protonfixes`
+  integration (`GAMEID=umu-<appid>` or `umu-default`, `STORE=steam`,
+  `PRESSURE_VESSEL_FILESYSTEMS_RW` exposing game, fixes, and FUSE overlay
+  mounts), with verified SHA-256 auto-installation into `tools/umu/umu-run`
+  and direct `<proton> waitforexitandrun` fallback when offline.
+- Added a **UMU Launcher** status and install/update section to **Settings →
+  Proton Manager** on Linux, and added `python3` to the `.deb` package
+  dependencies.
+- Filtered the game launcher file pickers (`Add launcher…` / `Edit` and legacy
+  target picker) to `Windows executable (*.exe)` by default, with an
+  `All files` dropdown option.
+
+### Fixed
+
+- Normalized `WINEPREFIX` to the compatdata root (`.../compatdata/<Game>`) and
+  pre-created `pfx/` and `drive_c/users` directories with a non-symlink fallback
+  so `umu-run` (`setup_pfx`) runs cleanly on both POSIX (`ext4`) and `ntfs3`
+  library drives without losing existing Proton prefixes or saves.
+
 ## [0.1.80] - 2026-12-04
 
 ### Fixed
