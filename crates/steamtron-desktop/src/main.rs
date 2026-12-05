@@ -2514,8 +2514,10 @@ fn try_overlay_wrapper() -> Option<i32> {
                 let wine_prefix = std::env::var_os("WINEPREFIX")
                     .map(std::path::PathBuf::from)
                     .filter(|value| !value.as_os_str().is_empty())
-                    .unwrap_or_else(|| steamtron_core::runtime::wine_prefix_path(&compat, false));
-                let _ = std::fs::create_dir_all(&wine_prefix);
+                    .map(|value| steamtron_core::runtime::wine_prefix_path(&value))
+                    .unwrap_or_else(|| steamtron_core::runtime::wine_prefix_path(&compat));
+                steamtron_core::runtime::prepare_umu_prefix(&wine_prefix)
+                    .map_err(|error| error.to_string())?;
                 let proton_dir = steamtron_core::runtime::proton_dir(Path::new(proton));
                 let mut process = hidden_command(umu);
                 #[cfg(target_os = "linux")]

@@ -174,20 +174,89 @@ pub fn proton_dir(proton: &Path) -> PathBuf {
     proton.to_path_buf()
 }
 
-/// Resolve the Wine prefix directory expected by `umu-run`'s `WINEPREFIX`.
+/// Resolve the compatdata root directory expected by `umu-run`'s `WINEPREFIX`.
 ///
-/// Existing SteamTron/Steam prefixes put `drive_c` inside a real `pfx/`
-/// subdirectory; preserving that directory avoids losing existing saves or
-/// registry state when switching launches to `umu-run`.
-pub fn wine_prefix_path(prefix: &Path, steam_mode: bool) -> PathBuf {
-    if prefix.file_name().and_then(|name| name.to_str()) == Some("pfx") {
-        return prefix.to_path_buf();
+/// `umu-run`'s `setup_pfx` treats `WINEPREFIX` as `compat_path` and looks for
+/// `pfx/` inside it. Passing `.../pfx` instead causes `umu-run` to look for
+/// `.../pfx/pfx` and fail when symlinking `.` on filesystems like `ntfs3`.
+pub fn wine_prefix_path(prefix: &Path) -> PathBuf {
+    compat_data_path(prefix)
+}
+
+#[cfg(unix)]
+fn current_unix_username() -> Option<String> {
+    unsafe {
+        let pwd = libc::getpwuid(libc::geteuid());
+        if !pwd.is_null() && !(*pwd).pw_name.is_null() {
+            if let Ok(name) = std::ffi::CStr::from_ptr((*pwd).pw_name).to_str() {
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
     }
-    let nested = prefix.join("pfx");
-    if steam_mode || (nested.is_dir() && !prefix.join("drive_c").exists()) {
-        return nested;
+    std::env::var("USER")
+        .ok()
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(unix)]
+fn ensure_symlink_or_dir(link: &Path, target: &str) -> std::io::Result<()> {
+    if link.exists() || fs::symlink_metadata(link).is_ok() {
+        return Ok(());
     }
-    prefix.to_path_buf()
+    if std::os::unix::fs::symlink(target, link).is_ok() {
+        return Ok(());
+    }
+    // Non-POSIX mounts such as Linux `ntfs3` reject relative symlinks with
+    // ENOENT; creating a real directory satisfies `umu_run.setup_pfx`.
+    fs::create_dir_all(link)
+}
+
+/// Prepare `compat_path` so `umu_run.setup_pfx` works on POSIX and NTFS mounts.
+///
+/// On `ntfs3` drives shared with Windows, `umu-run`'s relative symlinks
+/// (`pfx -> .` and `users/<user> -> steamuser`) fail with `ENOENT`. Ensuring
+/// `pfx/` and both user directories exist avoids `umu_run.setup_pfx` failing
+/// on symlink creation while keeping Wine/Proton prefix data in `pfx/`.
+#[cfg(not(target_os = "windows"))]
+pub fn prepare_umu_prefix(compat_path: &Path) -> Result<(), RuntimeError> {
+    let io_err = |path: &Path, source: std::io::Error| RuntimeError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    fs::create_dir_all(compat_path).map_err(|error| io_err(compat_path, error))?;
+    let pfx = compat_path.join("pfx");
+    // Preserve flat Wine prefixes (`drive_c` directly inside `compat_path`)
+    // when they live on POSIX filesystems where `umu-run` manages `pfx -> .`.
+    if !pfx.exists() && compat_path.join("drive_c").is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(&pfx).map_err(|error| io_err(&pfx, error))?;
+    #[cfg(unix)]
+    {
+        let users_dir = pfx.join("drive_c").join("users");
+        let steamuser = users_dir.join("steamuser");
+        let unixuser = current_unix_username();
+        let wineuser = unixuser
+            .as_deref()
+            .filter(|name| *name != "steamuser")
+            .map(|name| users_dir.join(name));
+        let wineuser_exists = wineuser.as_ref().is_some_and(|path| path.is_dir());
+        if !steamuser.is_dir() && !wineuser_exists {
+            fs::create_dir_all(&steamuser).map_err(|error| io_err(&steamuser, error))?;
+        }
+        if let (Some(name), Some(user_dir)) = (unixuser.as_deref(), wineuser.as_ref()) {
+            if steamuser.is_dir() && !user_dir.exists() {
+                ensure_symlink_or_dir(user_dir, "steamuser")
+                    .map_err(|error| io_err(user_dir, error))?;
+            } else if user_dir.is_dir() && !steamuser.exists() {
+                ensure_symlink_or_dir(&steamuser, name)
+                    .map_err(|error| io_err(&steamuser, error))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build the UMU `GAMEID` identifier used for `umu-database` / `protonfixes`.
@@ -266,11 +335,8 @@ pub fn apply_umu_environment(
     rw_paths: &[&Path],
 ) -> Result<PathBuf, RuntimeError> {
     let steam_mode = game.launch.prefix_mode == "steam";
-    let wine_prefix = wine_prefix_path(&game.installation.prefix, steam_mode);
-    fs::create_dir_all(&wine_prefix).map_err(|error| RuntimeError::Io {
-        path: wine_prefix.clone(),
-        source: error,
-    })?;
+    let wine_prefix = wine_prefix_path(&game.installation.prefix);
+    prepare_umu_prefix(&wine_prefix)?;
     environment.insert(
         "PROTONPATH".into(),
         proton_dir(proton).display().to_string(),
@@ -734,7 +800,12 @@ mod tests {
         );
         assert_eq!(
             plan.environment.get("WINEPREFIX").map(String::as_str),
-            Some(prefix.join("pfx").to_string_lossy().as_ref())
+            Some(prefix.to_string_lossy().as_ref())
+        );
+        assert!(prefix.join("pfx").is_dir(), "pfx dir must be prepared for umu-run");
+        assert!(
+            prefix.join("pfx/drive_c/users/steamuser").is_dir(),
+            "steamuser directory must exist before umu setup_pfx"
         );
         assert_eq!(plan.environment.get("GAMEID").map(String::as_str), Some("umu-42"));
         assert_eq!(plan.environment.get("STORE").map(String::as_str), Some("steam"));
