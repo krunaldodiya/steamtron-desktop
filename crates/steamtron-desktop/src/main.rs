@@ -1314,6 +1314,7 @@ fn pick_launch_executable(appid: String) -> Result<Option<String>, String> {
         .set_title("Choose launch executable")
         .set_directory(&game.common)
         .add_filter("Windows executable", &["exe"])
+        .add_filter("All files", &["*"])
         .pick_file()
     else {
         return Ok(None);
@@ -5522,6 +5523,8 @@ fn pick_managed_executable(
     let Some(path) = rfd::FileDialog::new()
         .set_title("Choose game launcher")
         .set_directory(directory)
+        .add_filter("Windows executable", &["exe"])
+        .add_filter("All files", &["*"])
         .pick_file()
     else {
         return Ok(None);
