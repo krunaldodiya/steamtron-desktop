@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::{
-    default_data_home, OverlayError, OverlayGame, OverlayLayout,
+    OverlayError, OverlayGame, OverlayLayout, default_data_home, prepare_private_dir, session_id,
 };
 
 pub struct LinuxOverlay {
@@ -83,37 +83,12 @@ impl LinuxOverlay {
             escape_mount_option(&self.layout.upper),
             escape_mount_option(&self.layout.work)
         );
-        let mut command = Command::new(&fuse);
-        sanitize_appimage_env(&mut command);
-        let output = command
-            .args(["-o", &options, "-o", "nosuid,nodev"])
-            .arg(&self.mount_point)
-            .output()
-            .map_err(|error| OverlayError::io(&fuse, error))?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if let Err(error) = mount_fuse_overlayfs(&fuse, &options, &self.mount_point) {
             self.cleanup_runtime();
-            return Err(OverlayError::MountFailed(if detail.is_empty() {
-                "fuse-overlayfs returned a non-zero status".into()
-            } else {
-                detail
-            }));
+            return Err(error);
         }
-
-        // fuse-overlayfs normally returns after the mount is visible, but give
-        // it a short bounded window for the mountinfo update.
-        for _ in 0..20 {
-            if is_mountpoint(&self.mount_point) {
-                self.mounted = true;
-                return Ok(&self.mount_point);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        self.cleanup_runtime();
-        Err(OverlayError::MountFailed(
-            "the fixes overlay did not become a mountpoint".into(),
-        ))
+        self.mounted = true;
+        Ok(&self.mount_point)
     }
 
     /// Ensure an explicit mount point is a plain directory, or create it.
@@ -188,6 +163,162 @@ impl Drop for LinuxOverlay {
     fn drop(&mut self) {
         let _ = self.unmount();
     }
+}
+
+/// In-place `fuse-overlayfs` writable layer over a Wine/Proton compat-data
+/// directory on filesystems that reject Wine's `X::` device symlinks.
+///
+/// The configured prefix stays on its drive as `lowerdir`; writes and POSIX
+/// symlinks (`dosdevices/<letter>::`, Proton DLL symlinks) land in a persistent
+/// `upper/` directory under the Linux data home and unmount cleanly on exit.
+pub struct LinuxPrefixOverlay {
+    compat: PathBuf,
+    upper: PathBuf,
+    work: PathBuf,
+    mounted: bool,
+}
+
+impl LinuxPrefixOverlay {
+    pub fn new(compat: impl Into<PathBuf>, key_hint: Option<&str>) -> Self {
+        Self::with_data_home(compat, key_hint, default_data_home())
+    }
+
+    pub fn with_data_home(
+        compat: impl Into<PathBuf>,
+        key_hint: Option<&str>,
+        data_home: impl Into<PathBuf>,
+    ) -> Self {
+        let compat = compat.into();
+        let data_home = data_home.into();
+        let key = prefix_key(&compat, key_hint);
+        let id = session_id();
+        Self {
+            upper: data_home.join("steamtron/upper").join(&key),
+            work: data_home
+                .join("steamtron/work")
+                .join(format!("{key}-{id}")),
+            compat,
+            mounted: false,
+        }
+    }
+
+    pub fn compat(&self) -> &Path {
+        &self.compat
+    }
+
+    pub fn upper(&self) -> &Path {
+        &self.upper
+    }
+
+    pub fn mount(&mut self) -> Result<&Path, OverlayError> {
+        if self.mounted {
+            return Ok(&self.compat);
+        }
+        let fuse = check_runtime_requirements()?;
+        fs::create_dir_all(&self.compat).map_err(|error| OverlayError::io(&self.compat, error))?;
+        if is_mountpoint(&self.compat) {
+            return Err(OverlayError::AlreadyMounted(
+                self.compat.display().to_string(),
+            ));
+        }
+        prepare_private_dir(&self.upper)?;
+        prepare_private_dir(&self.work)?;
+
+        let options = format!(
+            "lowerdir={},upperdir={},workdir={}",
+            escape_mount_option(&self.compat),
+            escape_mount_option(&self.upper),
+            escape_mount_option(&self.work)
+        );
+        if let Err(error) = mount_fuse_overlayfs(&fuse, &options, &self.compat) {
+            let _ = fs::remove_dir_all(&self.work);
+            return Err(error);
+        }
+        self.mounted = true;
+        Ok(&self.compat)
+    }
+
+    pub fn unmount(&mut self) -> Result<(), OverlayError> {
+        if self.mounted {
+            if is_mountpoint(&self.compat) {
+                unmount_path(&self.compat)?;
+            }
+            self.mounted = false;
+        }
+        if self.work.exists() {
+            let _ = fs::remove_dir_all(&self.work);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LinuxPrefixOverlay {
+    fn drop(&mut self) {
+        let _ = self.unmount();
+    }
+}
+
+fn prefix_key(compat: &Path, key_hint: Option<&str>) -> String {
+    if let Some(hint) = key_hint.map(str::trim).filter(|value| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) {
+        return format!("prefix-{hint}");
+    }
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(compat.as_os_str().as_encoded_bytes());
+    format!("prefix-{}", &format!("{:x}", digest.finalize())[..16])
+}
+
+fn mount_fuse_overlayfs(
+    fuse: &Path,
+    options: &str,
+    mount_point: &Path,
+) -> Result<(), OverlayError> {
+    let mut command = Command::new(fuse);
+    sanitize_appimage_env(&mut command);
+    let output = command
+        .args(["-o", options, "-o", "nosuid,nodev"])
+        .arg(mount_point)
+        .output()
+        .map_err(|error| OverlayError::io(fuse, error))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(OverlayError::MountFailed(if detail.is_empty() {
+            "fuse-overlayfs returned a non-zero status".into()
+        } else {
+            detail
+        }));
+    }
+
+    // fuse-overlayfs normally returns after the mount is visible, but give
+    // it a short bounded window for the mountinfo update.
+    for _ in 0..20 {
+        if is_mountpoint(mount_point) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Err(OverlayError::MountFailed(
+        "the overlay did not become a mountpoint".into(),
+    ))
+}
+
+/// Whether `path` is currently listed as a mountpoint in `/proc/self/mountinfo`.
+pub fn is_mounted(path: &Path) -> bool {
+    is_mountpoint(path)
+}
+
+/// Unmount `path` if it is currently a mountpoint (for example after a crash).
+pub fn unmount_if_mounted(path: &Path) -> Result<(), OverlayError> {
+    if is_mountpoint(path) {
+        unmount_path(path)?;
+    }
+    Ok(())
 }
 
 /// Verify that `fuse-overlayfs`, `fusermount3`/`fusermount`, and `/dev/fuse`
@@ -316,16 +447,25 @@ fn unmount_path(path: &Path) -> Result<(), OverlayError> {
         let Some(binary) = which(tool) else {
             continue;
         };
-        let mut command = Command::new(&binary);
-        sanitize_appimage_env(&mut command);
-        let status = command
-            .args(["-u", &path.to_string_lossy()])
-            .status()
-            .map_err(|error| OverlayError::io(path, error))?;
-        if status.success() {
-            return Ok(());
+        // Give short-lived background writers such as `wineserver` flushing
+        // registry hives a brief window to close files before lazy unmount.
+        for attempt in 0..10 {
+            let mut command = Command::new(&binary);
+            sanitize_appimage_env(&mut command);
+            let status = command
+                .args(["-u", &path.to_string_lossy()])
+                .status()
+                .map_err(|error| OverlayError::io(path, error))?;
+            if status.success() {
+                return Ok(());
+            }
+            last_error = format!("{tool} exited with {status}");
+            if attempt + 1 < 10 && is_mountpoint(path) {
+                std::thread::sleep(Duration::from_millis(150));
+            } else {
+                break;
+            }
         }
-        last_error = format!("{tool} exited with {status}");
         let mut lazy = Command::new(&binary);
         sanitize_appimage_env(&mut lazy);
         let status = lazy
