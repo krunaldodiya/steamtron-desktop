@@ -173,3 +173,4 @@ Start every file from [`TEMPLATE.md`](TEMPLATE.md).
 | [0149](0149-play-stop-pending-feedback.md) | Play and Stop pending feedback | done | 2026-11-24 |
 | [0150](0150-hidden-public-launch-root.md) | Hidden public launch root for managed games (POC) | done | 2026-11-26 |
 | [0151](0151-linux-hidden-launch-root.md) | Linux hidden launch root for managed games | active | 2026-11-27 |
+| [0152](0152-linux-prefix-overlay.md) | Linux in-place `fuse-overlayfs` prefix layer for `:`-unsafe drives | done | 2026-12-05 |

@@ -2333,6 +2333,7 @@ fn try_overlay_wrapper() -> Option<i32> {
     let mut appid = None;
     let mut common = None;
     let mut fixes = None;
+    let mut prefix_only = false;
     let mut command = Vec::new();
     let mut use_proton = false;
     let mut target_id = None;
@@ -2352,6 +2353,7 @@ fn try_overlay_wrapper() -> Option<i32> {
             "--appid" => { appid = args.get(index + 1).cloned(); index += 2; }
             "--common" => { common = args.get(index + 1).cloned(); index += 2; }
             "--fixes" => { fixes = args.get(index + 1).cloned(); index += 2; }
+            "--prefix-only" => { prefix_only = true; index += 1; }
             "--proton" => { use_proton = true; index += 1; }
             "--target-id" => { target_id = args.get(index + 1).cloned(); index += 2; }
             "--proton-path" => { proton_path = args.get(index + 1).cloned(); managed = true; index += 2; }
@@ -2372,99 +2374,116 @@ fn try_overlay_wrapper() -> Option<i32> {
     }
     let result = (|| -> Result<i32, String> {
         let appid = appid.ok_or("missing --appid")?;
-        let common = common.ok_or("missing --common")?;
-        let fixes = fixes.ok_or("missing --fixes")?;
-        overlay_log(format!("start appid={appid} common={common} fixes={fixes}"));
         if command.is_empty() {
             return Err("missing game command after --".into());
         }
-        let game = OverlayGame::new(common.clone(), fixes, Some(appid.clone()))
-            .map_err(|error| error.to_string())?;
         #[cfg(any(windows, target_os = "linux"))]
-        let real_mount = match (junction.as_deref(), base.as_deref()) {
-            (Some(link), Some(base)) if Path::new(base).is_dir() => {
-                Some((PathBuf::from(link), PathBuf::from(base)))
-            }
-            _ => None,
-        };
+        let mut real_path_guard: Option<JunctionGuard> = None;
         #[cfg(any(windows, target_os = "linux"))]
-        let mut real_path_guard: Option<JunctionGuard> = real_mount
-            .as_ref()
-            .map(|(link, base)| {
-                clear_mountpoint(link)?;
-                Ok::<_, String>(JunctionGuard {
-                    link: link.clone(),
-                    base: base.clone(),
-                    active: true,
-                })
-            })
-            .transpose()?;
-        #[cfg(any(windows, target_os = "linux"))]
-        let mut overlay = {
-            let overlay = PlatformOverlay::new(game);
-            let selected = real_mount
-                .as_ref()
-                .map(|(link, _)| link.clone())
-                .or_else(|| mountpoint.as_deref().map(PathBuf::from));
-            if let Some(path) = selected {
-                overlay.with_mount_point(path)
-            } else {
-                overlay
-            }
-        };
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let mut overlay = PlatformOverlay::new(game);
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = (&mountpoint, &junction, &base);
-        let merged = match overlay.mount() {
-            Ok(path) => path.to_path_buf(),
-            Err(error) => {
-                #[cfg(any(windows, target_os = "linux"))]
-                if let Some(mut guard) = real_path_guard.take() {
-                    let _ = guard.restore();
-                }
-                return Err(error.to_string());
-            }
-        };
-        overlay_log(format!("merged={}", merged.display()));
-        #[cfg(any(windows, target_os = "linux"))]
-        if real_mount.is_some() {
-            overlay_log(format!("mounted_at={}", merged.display()));
-        }
+        let mut real_mount: Option<(PathBuf, PathBuf)> = None;
         #[cfg(windows)]
-        overlay_log(format!(
-            "mount_mode={}",
-            if overlay.used_mount_manager() {
-                "mount-manager"
-            } else {
-                "legacy"
-            }
-        ));
-        #[cfg(target_os = "linux")]
-        overlay_log("mount_mode=fuse-overlayfs");
-        #[cfg(windows)]
-        let mut junction_guard = if real_mount.is_some() {
-            // The real path is the mount point for this run; it will be
-            // recreated as a junction to the base after unmount.
-            None
-        } else {
-            match (junction.as_deref(), base.as_deref()) {
-                (Some(link), Some(base)) => {
-                    retarget_junction(Path::new(link), &merged)?;
-                    overlay_log(format!("junction={link} -> {}", merged.display()));
-                    Some(JunctionGuard {
-                        link: PathBuf::from(link),
-                        base: PathBuf::from(base),
-                        active: true,
+        let mut junction_guard: Option<JunctionGuard> = None;
+        let mut active_overlay: Option<PlatformOverlay> = None;
+        let mut merged_root: Option<PathBuf> = None;
+
+        if !prefix_only {
+            let common = common.ok_or("missing --common")?;
+            let fixes = fixes.ok_or("missing --fixes")?;
+            overlay_log(format!("start appid={appid} common={common} fixes={fixes}"));
+            let game = OverlayGame::new(common.clone(), fixes, Some(appid.clone()))
+                .map_err(|error| error.to_string())?;
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                real_mount = match (junction.as_deref(), base.as_deref()) {
+                    (Some(link), Some(base)) if Path::new(base).is_dir() => {
+                        Some((PathBuf::from(link), PathBuf::from(base)))
+                    }
+                    _ => None,
+                };
+                real_path_guard = real_mount
+                    .as_ref()
+                    .map(|(link, base)| {
+                        clear_mountpoint(link)?;
+                        Ok::<_, String>(JunctionGuard {
+                            link: link.clone(),
+                            base: base.clone(),
+                            active: true,
+                        })
                     })
-                }
-                _ => None,
+                    .transpose()?;
             }
-        };
+            #[cfg(any(windows, target_os = "linux"))]
+            let mut overlay = {
+                let overlay = PlatformOverlay::new(game);
+                let selected = real_mount
+                    .as_ref()
+                    .map(|(link, _)| link.clone())
+                    .or_else(|| mountpoint.as_deref().map(PathBuf::from));
+                if let Some(path) = selected {
+                    overlay.with_mount_point(path)
+                } else {
+                    overlay
+                }
+            };
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let mut overlay = PlatformOverlay::new(game);
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let _ = (&mountpoint, &junction, &base);
+            let merged = match overlay.mount() {
+                Ok(path) => path.to_path_buf(),
+                Err(error) => {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if let Some(mut guard) = real_path_guard.take() {
+                        let _ = guard.restore();
+                    }
+                    return Err(error.to_string());
+                }
+            };
+            overlay_log(format!("merged={}", merged.display()));
+            #[cfg(any(windows, target_os = "linux"))]
+            if real_mount.is_some() {
+                overlay_log(format!("mounted_at={}", merged.display()));
+            }
+            #[cfg(windows)]
+            overlay_log(format!(
+                "mount_mode={}",
+                if overlay.used_mount_manager() {
+                    "mount-manager"
+                } else {
+                    "legacy"
+                }
+            ));
+            #[cfg(target_os = "linux")]
+            overlay_log("mount_mode=fuse-overlayfs");
+            #[cfg(windows)]
+            {
+                junction_guard = if real_mount.is_some() {
+                    None
+                } else {
+                    match (junction.as_deref(), base.as_deref()) {
+                        (Some(link), Some(base)) => {
+                            retarget_junction(Path::new(link), &merged)?;
+                            overlay_log(format!("junction={link} -> {}", merged.display()));
+                            Some(JunctionGuard {
+                                link: PathBuf::from(link),
+                                base: PathBuf::from(base),
+                                active: true,
+                            })
+                        }
+                        _ => None,
+                    }
+                };
+            }
+            merged_root = Some(merged);
+            active_overlay = Some(overlay);
+        } else {
+            overlay_log(format!("start appid={appid} mode=prefix-only"));
+        }
+
         // Only PlayTron launches pass --target-id. Steam launches must keep
         // using the command Steam prepared; otherwise a configured launcher
         // target silently overrides %command% for Steam Play.
-        let selected_target = if managed {
+        let selected_target = if managed || prefix_only {
             None
         } else {
             Config::load().ok().and_then(|config| {
@@ -2476,13 +2495,8 @@ fn try_overlay_wrapper() -> Option<i32> {
             })
         };
         let mut source_command = command.clone();
-        if let Some(target) = selected_target.as_ref() {
-            // Steam wraps %command% (steam-launch-wrapper -> runtime -> Proton
-            // -> game.exe). Replace only the game executable in that chain so
-            // the Proton/runtime wrappers are preserved. A bare PlayTron
-            // command is just the executable, which is handled by the same
-            // replacement.
-            let common_path = std::path::Path::new(&common);
+        if let (Some(target), Some(overlay)) = (selected_target.as_ref(), active_overlay.as_ref()) {
+            let common_path = overlay.game().common();
             let target_path = target.executable.display().to_string();
             let replace = command.iter().rposition(|value| {
                 let lower = value.to_ascii_lowercase();
@@ -2499,15 +2513,39 @@ fn try_overlay_wrapper() -> Option<i32> {
                 source_command.extend(command);
             }
         }
-        let rewritten: Vec<String> = source_command
-            .iter()
-            .map(|value| overlay.game().rewrite_arg(value, &merged))
-            .collect();
+        let rewritten: Vec<String> = match (active_overlay.as_ref(), merged_root.as_ref()) {
+            (Some(overlay), Some(merged)) => source_command
+                .iter()
+                .map(|value| overlay.game().rewrite_arg(value, merged))
+                .collect(),
+            _ => source_command,
+        };
+        #[cfg(target_os = "linux")]
+        let mut prefix_overlay: Option<steamtron_overlay::LinuxPrefixOverlay> = None;
         let mut process = if let Some(proton) = proton_path.as_deref() {
             let compat = compat
                 .as_deref()
                 .ok_or("missing --compat for a managed Proton launch")?;
             let compat = steamtron_core::runtime::compat_data_path(Path::new(compat));
+            #[cfg(target_os = "linux")]
+            {
+                if steamtron_overlay::is_mounted(&compat) && !has_overlay_users(&compat) {
+                    steamtron_overlay::unmount_if_mounted(&compat)
+                        .map_err(|error| error.to_string())?;
+                }
+                if steamtron_core::runtime::prefix_needs_overlay(&compat)
+                    .map_err(|error| error.to_string())?
+                {
+                    let mut layer = steamtron_overlay::LinuxPrefixOverlay::new(&compat, Some(&appid));
+                    layer.mount().map_err(|error| error.to_string())?;
+                    overlay_log(format!(
+                        "prefix_overlay=fuse-overlayfs compat={} upper={}",
+                        compat.display(),
+                        layer.upper().display()
+                    ));
+                    prefix_overlay = Some(layer);
+                }
+            }
             let client = match managed_steam_root.as_deref() {
                 Some(path) => std::path::PathBuf::from(path),
                 None => steam::steam_root().map_err(|e| e.to_string())?,
@@ -2526,9 +2564,19 @@ fn try_overlay_wrapper() -> Option<i32> {
                 #[cfg(target_os = "linux")]
                 sanitize_linux_child_env(&mut process);
                 let existing_rw = std::env::var("PRESSURE_VESSEL_FILESYSTEMS_RW").ok();
+                let mut rw_list: Vec<&Path> = Vec::new();
+                if let (Some(overlay), Some(merged)) = (active_overlay.as_ref(), merged_root.as_ref()) {
+                    rw_list.push(merged.as_path());
+                    rw_list.push(overlay.game().common());
+                    rw_list.push(overlay.game().fixes());
+                }
+                #[cfg(target_os = "linux")]
+                if prefix_overlay.is_some() {
+                    rw_list.push(compat.as_path());
+                }
                 if let Some(merged_rw) = steamtron_core::runtime::merge_pressure_vessel_rw(
                     existing_rw.as_deref(),
-                    &[&merged, overlay.game().common(), overlay.game().fixes()],
+                    &rw_list,
                 ) {
                     process.env("PRESSURE_VESSEL_FILESYSTEMS_RW", merged_rw);
                 }
@@ -2541,7 +2589,7 @@ fn try_overlay_wrapper() -> Option<i32> {
                     .arg(&rewritten[0])
                     .env("PROTONPATH", proton_dir)
                     .env("WINEPREFIX", wine_prefix)
-                    .env("STEAM_COMPAT_DATA_PATH", compat)
+                    .env("STEAM_COMPAT_DATA_PATH", &compat)
                     .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
                     .env("PROTON_VERB", "waitforexitandrun")
                     .env("SteamAppId", &appid)
@@ -2554,7 +2602,7 @@ fn try_overlay_wrapper() -> Option<i32> {
                 process
                     .arg("waitforexitandrun")
                     .arg(&rewritten[0])
-                    .env("STEAM_COMPAT_DATA_PATH", compat)
+                    .env("STEAM_COMPAT_DATA_PATH", &compat)
                     .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
                     .env("SteamAppId", &appid)
                     .env("SteamGameId", &appid);
@@ -2567,7 +2615,7 @@ fn try_overlay_wrapper() -> Option<i32> {
                 process
                     .arg("waitforexitandrun")
                     .arg(&rewritten[0])
-                    .env("STEAM_COMPAT_DATA_PATH", compat)
+                    .env("STEAM_COMPAT_DATA_PATH", &compat)
                     .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", client)
                     .env("SteamAppId", &appid)
                     .env("SteamGameId", &appid);
@@ -2597,21 +2645,34 @@ fn try_overlay_wrapper() -> Option<i32> {
         // runs a nested executable from its own directory (e.g. Max Payne 3's
         // PlayMaxPayne3.exe); running it from the game root changes its
         // relative-path configuration and can terminate it immediately.
-        let workdir = if let Some(cwd) = managed_cwd.as_deref() {
-            std::path::PathBuf::from(overlay.game().rewrite_arg(cwd, &merged))
-        } else {
-            selected_target
-                .as_ref()
-                .map(|target| overlay.game().rewrite_arg(
-                    &target.executable.display().to_string(),
-                    &merged,
-                ))
-                .and_then(|path| std::path::Path::new(&path).parent().map(std::path::Path::to_path_buf))
+        let workdir = match (active_overlay.as_ref(), merged_root.as_ref()) {
+            (Some(overlay), Some(merged)) => {
+                if let Some(cwd) = managed_cwd.as_deref() {
+                    std::path::PathBuf::from(overlay.game().rewrite_arg(cwd, merged))
+                } else {
+                    selected_target
+                        .as_ref()
+                        .map(|target| overlay.game().rewrite_arg(
+                            &target.executable.display().to_string(),
+                            merged,
+                        ))
+                        .and_then(|path| std::path::Path::new(&path).parent().map(std::path::Path::to_path_buf))
+                        .or_else(|| {
+                            let candidate = std::path::Path::new(&rewritten[0]).parent()?;
+                            candidate.starts_with(merged).then(|| candidate.to_path_buf())
+                        })
+                        .unwrap_or_else(|| merged.clone())
+                }
+            }
+            _ => managed_cwd
+                .as_deref()
+                .map(std::path::PathBuf::from)
                 .or_else(|| {
-                    let candidate = std::path::Path::new(&rewritten[0]).parent()?;
-                    candidate.starts_with(&merged).then(|| candidate.to_path_buf())
+                    std::path::Path::new(&rewritten[0])
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
                 })
-                .unwrap_or_else(|| merged.clone())
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))),
         };
         overlay_log(format!("cwd={}", workdir.display()));
         process.args(&rewritten[1..]).current_dir(&workdir);
@@ -2630,9 +2691,11 @@ fn try_overlay_wrapper() -> Option<i32> {
                 }
             }
         }
-        if let Some(appid) = overlay.game().appid() {
-            process.env("SteamAppId", appid);
-            process.env("SteamGameId", appid);
+        if let Some(overlay) = active_overlay.as_ref() {
+            if let Some(appid) = overlay.game().appid() {
+                process.env("SteamAppId", appid);
+                process.env("SteamGameId", appid);
+            }
         }
         overlay_log(format!("exec={}", rewritten.join(" ")));
         // A fix that ships a DLL (steam_api64, uplay_r1_loader64, version, etc.)
@@ -2640,14 +2703,16 @@ fn try_overlay_wrapper() -> Option<i32> {
         // automatically from the merged folder; on Linux/Proton Wine needs
         // WINEDLLOVERRIDES=<name>=n,b.
         #[cfg(target_os = "linux")]
-        if let Some(value) = fixes_dll_overrides(
-            overlay.game().fixes(),
-            std::env::var_os("WINEDLLOVERRIDES").as_deref(),
-        ) {
-            process.env("WINEDLLOVERRIDES", value);
+        if let Some(overlay) = active_overlay.as_ref() {
+            if let Some(value) = fixes_dll_overrides(
+                overlay.game().fixes(),
+                std::env::var_os("WINEDLLOVERRIDES").as_deref(),
+            ) {
+                process.env("WINEDLLOVERRIDES", value);
+            }
         }
         #[cfg(not(target_os = "linux"))]
-        {
+        if let Some(overlay) = active_overlay.as_ref() {
             let mut overrides: Vec<String> = ["uplay_r1_loader64", "uplay_r1_loader", "dbdata"]
                 .into_iter()
                 .filter(|name| overlay.game().fixes().join(format!("{name}.dll")).is_file())
@@ -2686,16 +2751,18 @@ fn try_overlay_wrapper() -> Option<i32> {
                 // directly, with the correct cwd and no second mount.
                 overlay_log("game requires elevation; relaunching the overlay elevated");
                 #[cfg(windows)]
-                if real_mount.is_some() {
-                    overlay.unmount().map_err(|error| error.to_string())?;
-                    if let Some(mut guard) = real_path_guard.take() {
-                        guard.restore()?;
+                if let Some(mut overlay) = active_overlay.take() {
+                    if real_mount.is_some() {
+                        overlay.unmount().map_err(|error| error.to_string())?;
+                        if let Some(mut guard) = real_path_guard.take() {
+                            guard.restore()?;
+                        }
+                    } else {
+                        if let Some(mut guard) = junction_guard.take() {
+                            guard.restore()?;
+                        }
+                        overlay.unmount().map_err(|error| error.to_string())?;
                     }
-                } else {
-                    if let Some(mut guard) = junction_guard.take() {
-                        guard.restore()?;
-                    }
-                    overlay.unmount().map_err(|error| error.to_string())?;
                 }
                 let exe = std::env::current_exe().map_err(|error| {
                     format!("could not resolve the overlay executable: {error}")
@@ -2762,16 +2829,18 @@ fn try_overlay_wrapper() -> Option<i32> {
                                 "launcher restart loop detected ({spawned} processes in 15s); stopping"
                             ));
                             let _ = tree.terminate();
-                            if real_mount.is_some() {
-                                let _ = overlay.unmount();
-                                if let Some(mut guard) = real_path_guard.take() {
-                                    let _ = guard.restore();
+                            if let Some(mut overlay) = active_overlay.take() {
+                                if real_mount.is_some() {
+                                    let _ = overlay.unmount();
+                                    if let Some(mut guard) = real_path_guard.take() {
+                                        let _ = guard.restore();
+                                    }
+                                } else {
+                                    if let Some(mut guard) = junction_guard.take() {
+                                        let _ = guard.restore();
+                                    }
+                                    let _ = overlay.unmount();
                                 }
-                            } else {
-                                if let Some(mut guard) = junction_guard.take() {
-                                    let _ = guard.restore();
-                                }
-                                let _ = overlay.unmount();
                             }
                             return Err(
                                 "The launcher is restarting repeatedly; the game-specific patch is incompatible."
@@ -2786,30 +2855,49 @@ fn try_overlay_wrapper() -> Option<i32> {
             }
         }
         #[cfg(target_os = "linux")]
-        if has_overlay_users(&merged) {
-            overlay_log("launcher exited; keeping the overlay mounted for child processes");
-            while has_overlay_users(&merged) {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+        {
+            let watching_merged = merged_root
+                .as_ref()
+                .is_some_and(|path| has_overlay_users(path));
+            let watching_prefix = prefix_overlay
+                .as_ref()
+                .is_some_and(|layer| has_overlay_users(layer.compat()));
+            if watching_merged || watching_prefix {
+                overlay_log("launcher exited; keeping the overlay mounted for child processes");
+                while merged_root.as_ref().is_some_and(|path| has_overlay_users(path))
+                    || prefix_overlay
+                        .as_ref()
+                        .is_some_and(|layer| has_overlay_users(layer.compat()))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                overlay_log("child processes finished");
             }
-            overlay_log("child processes finished");
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        if real_mount.is_some() {
-            overlay.unmount().map_err(|error| error.to_string())?;
-            if let Some(mut guard) = real_path_guard.take() {
-                if let Err(error) = guard.restore() {
-                    overlay_log(format!("launch root restore failed: {error}"));
+            if let Some(mut layer) = prefix_overlay.take() {
+                if let Err(error) = layer.unmount() {
+                    overlay_log(format!("prefix overlay unmount failed: {error}"));
                 }
             }
-            return Ok(code);
         }
-        #[cfg(windows)]
-        if let Some(mut guard) = junction_guard.take() {
-            if let Err(error) = guard.restore() {
-                overlay_log(format!("junction restore failed: {error}"));
+        if let Some(mut overlay) = active_overlay.take() {
+            #[cfg(any(windows, target_os = "linux"))]
+            if real_mount.is_some() {
+                overlay.unmount().map_err(|error| error.to_string())?;
+                if let Some(mut guard) = real_path_guard.take() {
+                    if let Err(error) = guard.restore() {
+                        overlay_log(format!("launch root restore failed: {error}"));
+                    }
+                }
+                return Ok(code);
             }
+            #[cfg(windows)]
+            if let Some(mut guard) = junction_guard.take() {
+                if let Err(error) = guard.restore() {
+                    overlay_log(format!("junction restore failed: {error}"));
+                }
+            }
+            overlay.unmount().map_err(|error| error.to_string())?;
         }
-        overlay.unmount().map_err(|error| error.to_string())?;
         Ok(code)
     })();
     Some(match result {
@@ -4049,6 +4137,16 @@ fn clear_launch_path(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
+    if metadata.is_file() {
+        use std::io::Read;
+        let mut header = [0u8; 8];
+        if let Ok(mut file) = std::fs::File::open(path) {
+            if file.read_exact(&mut header).is_ok() && &header == b"IntxLNK\x01" {
+                return std::fs::remove_file(path)
+                    .map_err(|error| format!("could not remove {}: {error}", path.display()));
+            }
+        }
+    }
     Err(format!(
         "{} is not a symlink or directory",
         path.display()
@@ -4396,6 +4494,16 @@ fn ensure_all_real_path_layouts() {
     for game in library.games() {
         if game.installation.mode != steamtron_core::library::InstallMode::Managed {
             continue;
+        }
+        let compat = steamtron_core::runtime::compat_data_path(&game.installation.prefix);
+        if steamtron_overlay::is_mounted(&compat)
+            && !managed_runs()
+                .lock()
+                .map(|runs| runs.contains_key(&game.id))
+                .unwrap_or(true)
+            && game_process_pids(game).is_empty()
+        {
+            let _ = steamtron_overlay::unmount_if_mounted(&compat);
         }
         match ensure_real_path(game, true) {
             Ok(Some(_)) => prepared += 1,
@@ -4770,7 +4878,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         .try_clone()
         .map_err(|error| format!("{}: {error}", log.display()))?;
 
-    let (mut command, mode, program, proton_for_hook, arguments, overlay, fixes, launch_cwd) = {
+    let (mut command, mode, program, proton_for_hook, arguments, overlay, uses_wrapper, fixes, launch_cwd) = {
     let target = primary_target(&game)
         .cloned()
         .ok_or_else(|| "This game has no launch target yet.".to_string())?;
@@ -4852,6 +4960,18 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
             }
         }
     };
+    #[cfg(target_os = "linux")]
+    let prefix_needs_overlay = {
+        let compat = steamtron_core::runtime::compat_data_path(&game.installation.prefix);
+        if steamtron_overlay::is_mounted(&compat) && game_process_pids(&game).is_empty() {
+            let _ = steamtron_overlay::unmount_if_mounted(&compat);
+        }
+        steamtron_core::runtime::prefix_needs_overlay(&compat)
+            .map_err(|error| error.to_string())?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let prefix_needs_overlay = false;
+    let uses_wrapper = use_overlay || prefix_needs_overlay;
     let command = if use_overlay {
         #[cfg(target_os = "linux")]
         steamtron_overlay::check_platform_support().map_err(|error| error.to_string())?;
@@ -5006,6 +5126,66 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
             command.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
         }
         command
+    } else if prefix_needs_overlay {
+        #[cfg(target_os = "linux")]
+        {
+            steamtron_overlay::check_platform_support().map_err(|error| error.to_string())?;
+            let appid = game
+                .metadata_app_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| game.id.clone());
+            let steam_root_display = client_root.display().to_string();
+            let exe = steamtron_executable()?;
+            let mut command = hidden_command(&exe);
+            command
+                .arg("--steamtron-overlay")
+                .arg("--prefix-only")
+                .arg("--appid")
+                .arg(&appid)
+                .arg("--cwd")
+                .arg(&plan.cwd)
+                .arg("--steam-root")
+                .arg(&steam_root_display)
+                .arg("--log")
+                .arg(&log)
+                .arg("--proton-path")
+                .arg(&plan.program)
+                .arg("--compat")
+                .arg(steamtron_core::runtime::compat_data_path(
+                    &game.installation.prefix,
+                ))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(umu_path) = umu_run.as_ref() {
+                command.arg("--umu-run").arg(umu_path);
+            }
+            let target_arg = plan
+                .arguments
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| plan.program.display().to_string());
+            command.arg("--").arg(&target_arg);
+            command.args(&plan.arguments[2..]);
+            command.envs(&plan.environment);
+            if !game.launch.requires_steam {
+                let existing = plan
+                    .environment
+                    .get("WINEDLLOVERRIDES")
+                    .map(std::ffi::OsStr::new);
+                if let Some(overrides) = common_emulator_overrides(&game.installation.root, existing) {
+                    if !plan.environment.contains_key("PROTON_DISABLE_LSTEAMCLIENT") {
+                        command.env("PROTON_DISABLE_LSTEAMCLIENT", "1");
+                    }
+                    if let Some(value) = overrides {
+                        command.env("WINEDLLOVERRIDES", value);
+                    }
+                }
+            }
+            command
+        }
+        #[cfg(not(target_os = "linux"))]
+        unreachable!()
     } else {
         #[cfg(not(target_os = "windows"))]
         let mut command = if let Some(umu_path) = umu_run.as_ref() {
@@ -5059,6 +5239,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
         proton_for_hook,
         plan.arguments,
         use_overlay,
+        uses_wrapper,
         fixes,
         plan.cwd,
     )
@@ -5099,7 +5280,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
     #[cfg(not(windows))]
     let _ = &launch_cwd;
     #[cfg(windows)]
-    let child = if overlay {
+    let child = if uses_wrapper {
         // The overlay command already writes through --log and has null stdio.
         // Close the app's handles so the wrapper can append to the same file.
         drop(stdout);
@@ -5116,7 +5297,7 @@ fn play_managed(game_id: String) -> Result<serde_json::Value, String> {
             .map_err(|error| format!("Could not start the game: {error}"))?
     };
     #[cfg(not(windows))]
-    let child = if overlay {
+    let child = if uses_wrapper {
         drop(stdout);
         drop(stderr);
         command
@@ -5474,6 +5655,10 @@ fn stop_managed_blocking(game_id: String) -> Result<(), String> {
             return Err("The game processes did not stop.".into());
         }
         restore_real_path_after_run(&game_id);
+        if let Some(game) = game.as_ref() {
+            let compat = steamtron_core::runtime::compat_data_path(&game.installation.prefix);
+            let _ = steamtron_overlay::unmount_if_mounted(&compat);
+        }
         return Ok(());
     }
     #[cfg(not(target_os = "linux"))]

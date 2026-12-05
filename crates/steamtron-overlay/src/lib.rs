@@ -13,7 +13,9 @@ use uuid::Uuid;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{LinuxOverlay, check_platform_support};
+pub use linux::{
+    LinuxOverlay, LinuxPrefixOverlay, check_platform_support, is_mounted, unmount_if_mounted,
+};
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -314,7 +316,7 @@ impl OverlayLayout {
     }
 }
 
-fn prepare_private_dir(path: &Path) -> Result<(), OverlayError> {
+pub(crate) fn prepare_private_dir(path: &Path) -> Result<(), OverlayError> {
     fs::create_dir_all(path).map_err(|error| OverlayError::io(path, error))?;
     if fs::symlink_metadata(path)
         .map_err(|error| OverlayError::io(path, error))?
