@@ -6345,6 +6345,24 @@ fn detect_proton_runners() -> Vec<serde_json::Value> {
             runners.push(runner_entry(&path, source));
         }
     };
+    let runners_root = steamtron_core::paths::layout().runners();
+    if let Ok(entries) = std::fs::read_dir(&runners_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir()
+                || path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.'))
+            {
+                continue;
+            }
+            let runner = path.join("proton");
+            if runner.is_file() {
+                push(runner, "downloaded");
+            }
+        }
+    }
     if let Ok(libraries) = steam::libraries() {
         for library in libraries {
             let common = library.join("common");
@@ -9908,6 +9926,7 @@ fn main() {
                 steamtron_library::managed::cleanup_legacy_lua_files();
                 steamtron_library::managed::organize_manifest_store();
                 steamtron_library::managed::populate_missing_appmanifests();
+                steamtron_core::library::normalize_library_and_manifests();
                 steamtron_library::discovery::backfill_drive_manifests();
                 let _ = std::fs::remove_file(
                     steamtron_core::paths::layout()

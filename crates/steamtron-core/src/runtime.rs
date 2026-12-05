@@ -56,13 +56,139 @@ pub fn primary_target(game: &Game) -> Option<&LaunchTarget> {
         .or_else(|| game.launch_targets.first())
 }
 
-/// Honour the globally selected Proton runner when a game has no override.
-pub fn use_default_proton(game: &mut Game, default_proton: &str) {
-    if game.launch.proton.is_empty()
-        && game.installation.proton.is_empty()
-        && !default_proton.is_empty()
+const STEAMTRON_RUNNER_SPEC_PREFIX: &str = "steamtron-runner:";
+const STEAM_PROTON_SPEC_PREFIX: &str = "steam-proton:";
+
+fn normalize_slashes(raw: &str) -> String {
+    raw.trim().replace('\\', "/")
+}
+
+fn proton_entry_in(dir: &Path) -> Option<PathBuf> {
+    let nested = dir.join("proton");
+    if nested.is_file() {
+        Some(nested)
+    } else if dir.is_dir() {
+        Some(dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn runner_dir_after<'a>(normalized: &'a str, marker: &str) -> Option<&'a str> {
+    let idx = normalized.find(marker)?;
+    let tail = &normalized[idx + marker.len()..];
+    let dir = tail.split('/').find(|part| !part.is_empty())?;
+    (!dir.is_empty()).then_some(dir)
+}
+
+/// Convert a local machine Proton path into a portable identifier for shared
+/// drive manifests (`steamtron-runner:<dir>`, `steam-proton:<dir>`), avoiding
+/// username- or `$HOME`-specific paths on external drives.
+pub fn portable_proton_spec(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(STEAMTRON_RUNNER_SPEC_PREFIX)
+        || trimmed.starts_with(STEAM_PROTON_SPEC_PREFIX)
     {
-        game.launch.proton = default_proton.to_owned();
+        return trimmed.to_owned();
+    }
+    let normalized = normalize_slashes(trimmed);
+    if let Some(dir) = runner_dir_after(&normalized, "/steamtron/runners/") {
+        return format!("{STEAMTRON_RUNNER_SPEC_PREFIX}{dir}");
+    }
+    if let Some(dir) = runner_dir_after(&normalized, "/steamapps/common/") {
+        if dir.to_ascii_lowercase().contains("proton")
+            || normalized.ends_with("/proton")
+        {
+            return format!("{STEAM_PROTON_SPEC_PREFIX}{dir}");
+        }
+    }
+    if normalized.contains("/umutron/") {
+        if let Some(dir) = runner_dir_after(&normalized, "/runners/") {
+            let local_equivalent = crate::paths::layout().runners().join(dir);
+            if proton_entry_in(&local_equivalent).is_some() {
+                return format!("{STEAMTRON_RUNNER_SPEC_PREFIX}{dir}");
+            }
+        }
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+fn resolve_proton_spec_with(
+    raw: &str,
+    runners_root: &Path,
+    steam_libraries: &[PathBuf],
+) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(name) = trimmed.strip_prefix(STEAMTRON_RUNNER_SPEC_PREFIX) {
+        return proton_entry_in(&runners_root.join(name.trim()));
+    }
+    if let Some(name) = trimmed.strip_prefix(STEAM_PROTON_SPEC_PREFIX) {
+        let name = name.trim();
+        for lib in steam_libraries {
+            if let Some(found) = proton_entry_in(&lib.join("common").join(name)) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    let literal = Path::new(trimmed);
+    if literal.exists() {
+        return Some(literal.to_path_buf());
+    }
+    let normalized = normalize_slashes(trimmed);
+    if let Some(name) = runner_dir_after(&normalized, "/steamtron/runners/") {
+        if let Some(found) = proton_entry_in(&runners_root.join(name)) {
+            return Some(found);
+        }
+    }
+    if let Some(name) = runner_dir_after(&normalized, "/steamapps/common/") {
+        for lib in steam_libraries {
+            if let Some(found) = proton_entry_in(&lib.join("common").join(name)) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(name) = runner_dir_after(&normalized, "/runners/") {
+        if let Some(found) = proton_entry_in(&runners_root.join(name)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolve a stored Proton runner (portable tag, current path, or relocated
+/// user-home path) to an existing runner binary/directory on this machine.
+pub fn resolve_proton_spec(raw: &str) -> Option<PathBuf> {
+    let runners_root = crate::paths::layout().runners();
+    let libraries = crate::steam::libraries().unwrap_or_default();
+    resolve_proton_spec_with(raw, &runners_root, &libraries)
+}
+
+/// True when `raw` points to a user/machine-specific path (for example under
+/// `/home/<user>` or `/umutron/`) or portable runner spec rather than a generic path.
+pub fn is_portable_or_user_runner_spec(raw: &str) -> bool {
+    let normalized = normalize_slashes(raw);
+    normalized.starts_with(STEAMTRON_RUNNER_SPEC_PREFIX)
+        || normalized.starts_with(STEAM_PROTON_SPEC_PREFIX)
+        || normalized.starts_with("/home/")
+        || normalized.starts_with("/Users/")
+        || normalized.contains("/umutron/")
+        || normalized.contains("/steamtron/runners/")
+        || normalized.contains("/steamapps/common/")
+}
+
+/// Honour the globally selected Proton runner when a game has no working runner.
+pub fn use_default_proton(game: &mut Game, default_proton: &str) {
+    let has_working = proton_runner(game).is_some_and(|path| path.exists());
+    if !has_working && !default_proton.is_empty() {
+        game.launch.proton = resolve_proton_spec(default_proton)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| default_proton.to_owned());
     }
 }
 
@@ -102,10 +228,18 @@ pub fn resolve_executable(root: &Path, executable: &Path) -> Option<PathBuf> {
     candidate.is_file().then_some(candidate)
 }
 
-fn proton_runner(game: &Game) -> Option<&Path> {
+fn proton_runner(game: &Game) -> Option<PathBuf> {
     for value in [&game.launch.proton, &game.installation.proton] {
-        if !value.is_empty() {
-            return Some(Path::new(value));
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resolved) = resolve_proton_spec(trimmed) {
+            return Some(resolved);
+        }
+        let raw = Path::new(trimmed);
+        if raw.exists() {
+            return Some(raw.to_path_buf());
         }
     }
     None
@@ -813,6 +947,59 @@ mod tests {
         assert_eq!(
             plan.environment.get("PRESSURE_VESSEL_FILESYSTEMS_RW").map(String::as_str),
             Some(format!("/custom:{}", root.display()).as_str())
+        );
+    }
+
+    #[test]
+    fn portable_proton_spec_strips_user_home_and_resolves_across_users() {
+        let temp = tempfile::tempdir().unwrap();
+        let bob_runners = temp.path().join("bob/.local/share/steamtron/runners");
+        let bob_proton_dir = bob_runners.join("GE-Proton11-16");
+        fs::create_dir_all(&bob_proton_dir).unwrap();
+        let bob_proton = bob_proton_dir.join("proton");
+        fs::write(&bob_proton, b"#!/bin/sh\n").unwrap();
+
+        let bob_steam = temp.path().join("bob/.local/share/Steam/steamapps");
+        let bob_steam_proton = bob_steam.join("common/Proton - Experimental/proton");
+        fs::create_dir_all(bob_steam_proton.parent().unwrap()).unwrap();
+        fs::write(&bob_steam_proton, b"#!/bin/sh\n").unwrap();
+
+        assert_eq!(
+            portable_proton_spec("/home/alice/.local/share/steamtron/runners/GE-Proton11-16/proton"),
+            "steamtron-runner:GE-Proton11-16"
+        );
+        assert_eq!(
+            portable_proton_spec("/home/alice/.local/share/Steam/steamapps/common/Proton - Experimental/proton"),
+            "steam-proton:Proton - Experimental"
+        );
+        assert_eq!(
+            portable_proton_spec("/home/alice/.local/share/umutron/proton-manager/runners/gone-runner"),
+            ""
+        );
+
+        assert_eq!(
+            resolve_proton_spec_with("steamtron-runner:GE-Proton11-16", &bob_runners, &[bob_steam.clone()]),
+            Some(bob_proton.clone())
+        );
+        assert_eq!(
+            resolve_proton_spec_with(
+                "/home/alice/.local/share/steamtron/runners/GE-Proton11-16/proton",
+                &bob_runners,
+                &[bob_steam.clone()]
+            ),
+            Some(bob_proton)
+        );
+        assert_eq!(
+            resolve_proton_spec_with("steam-proton:Proton - Experimental", &bob_runners, &[bob_steam.clone()]),
+            Some(bob_steam_proton.clone())
+        );
+        assert_eq!(
+            resolve_proton_spec_with(
+                "/home/alice/.local/share/Steam/steamapps/common/Proton - Experimental/proton",
+                &bob_runners,
+                &[bob_steam]
+            ),
+            Some(bob_steam_proton)
         );
     }
 }

@@ -1,3 +1,26 @@
+## [0.1.86] - 2026-12-05
+
+### Changed
+
+- Made per-game `appmanifest_*.json` files and `library.json` portable across OS
+  reinstalls, username changes, and moved library drives, and standardized every
+  drive manifest onto one canonical schema:
+  - Serializes Proton runners cleanly (`steamtron-runner:<dir>`, `steam-proton:<dir>`)
+    and `prelaunch.path` relative to `installation.root`, stripping dead legacy
+    `/umutron/` runner paths and machine-specific `$HOME` / `/mnt/krunal/...`
+    paths.
+  - Resolves portable and relocated `$HOME` Proton runner paths across users in
+    `steamtron-core`, discovers downloaded runners in `detect_proton_runners`,
+    and falls back to `default_proton` automatically when a legacy runner is
+    absent.
+  - Relocates existing entries when a library drive mounts at a new path in
+    `Library::open` and `discovery::adopt_drive_games_at` without duplicating
+    entries.
+  - Strips installed-manifest bloat (`backup_format`, `components`,
+    `content_archive`, `quicklook`, `integrity`, `integrity_format`,
+    `integrity_sha256`, and legacy `launch_targets`) while normalizing all
+    manifests on startup and via `steamtron-overlay managed normalize-manifests`.
+
 ## [0.1.85] - 2026-12-05
 
 ### Changed

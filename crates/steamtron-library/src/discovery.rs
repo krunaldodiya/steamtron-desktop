@@ -452,12 +452,15 @@ fn sanitize_cross_os_launch_fields(game: &mut Game) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let proton_ok = |value: &str| !value.is_empty() && Path::new(value).exists();
-        if !proton_ok(&game.launch.proton) {
-            game.launch.proton.clear();
-        }
-        if !proton_ok(&game.installation.proton) {
-            game.installation.proton.clear();
+        for field in [&mut game.launch.proton, &mut game.installation.proton] {
+            if field.is_empty() {
+                continue;
+            }
+            if let Some(resolved) = steamtron_core::runtime::resolve_proton_spec(field) {
+                *field = resolved.display().to_string();
+            } else if !Path::new(field.as_str()).exists() {
+                field.clear();
+            }
         }
     }
     if !game.launch.prelaunch.is_empty() && !Path::new(&game.launch.prelaunch).is_file() {
@@ -513,6 +516,7 @@ pub fn adopt_drive_games_at(
         .filter(|path| path.is_file() && is_appmanifest_file(path))
         .collect();
     manifest_files.sort();
+    let mut relocated = false;
 
     for manifest_path in manifest_files {
         let Ok(bytes) = fs::read(&manifest_path) else {
@@ -559,6 +563,54 @@ pub fn adopt_drive_games_at(
             base.join("common").join(folder)
         };
         let root_key = normalized_root_key(&candidate_root);
+        let relocated_existing = if known_ids.contains(&id.to_ascii_lowercase())
+            || app_id.is_some_and(|aid| known_app_ids.contains(&aid))
+        {
+            library
+                .games()
+                .iter()
+                .find(|game| {
+                    game.id.eq_ignore_ascii_case(&id)
+                        || app_id.is_some_and(|aid| game.metadata_app_id == Some(aid))
+                })
+                .filter(|existing| {
+                    (existing.installation.mode == InstallMode::Managed
+                        || steamtron_core::library::drive_root_for(&existing.installation.root)
+                            .is_some())
+                        && !existing.installation.root.is_dir()
+                        && candidate_root.is_dir()
+                })
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(mut existing) = relocated_existing {
+            existing.installation.mode = InstallMode::Managed;
+            existing.installation.root = candidate_root.clone();
+            existing.installation.manifest = manifest_path.clone();
+            existing.installation.confirmed = true;
+            existing.apply_appmanifest_settings_at(&manifest, &base);
+            existing.launch_targets = resolve_manifest_targets(&manifest, &candidate_root);
+            #[cfg(not(target_os = "windows"))]
+            steamtron_core::library::normalize_linux_umu_prefix(&mut existing);
+            sanitize_cross_os_launch_fields(&mut existing);
+            if !existing.launch_targets.is_empty() {
+                mark_setup_completed(&mut existing);
+            }
+            if library.upsert_game(existing).is_ok() {
+                relocated = true;
+                known_roots.insert(root_key);
+                report.adopted.push(AdoptedGameSummary {
+                    id,
+                    title,
+                    app_id,
+                    source: "relocated".into(),
+                    registered: false,
+                    launchers: 0,
+                });
+                continue;
+            }
+        }
         if known_ids.contains(&id.to_ascii_lowercase())
             || app_id.is_some_and(|aid| known_app_ids.contains(&aid))
             || known_roots.contains(&root_key)
@@ -817,11 +869,12 @@ pub fn adopt_drive_games_at(
         report.adopted.push(summary);
     }
 
-    if !report.adopted.is_empty() {
+    if !report.adopted.is_empty() || relocated {
         library
             .save()
             .map_err(|error| LibraryError::Invalid(error.to_string()))?;
     }
+    let _ = steamtron_core::library::normalize_drive_appmanifests(&base);
     Ok(report)
 }
 
@@ -1002,5 +1055,70 @@ mod tests {
         let game = library.game_by_app_id(777).unwrap();
         assert_eq!(game.launch_targets[0].executable, common.join("Orphan.exe"));
         assert!(game.installation.confirmed);
+    }
+
+    #[test]
+    fn relocates_moved_library_drive_without_duplicating() {
+        let temp = tempfile::tempdir().unwrap();
+        let old_drive = temp.path().join("old_disk");
+        let new_drive = temp.path().join("new_disk");
+        let new_base = steamtronapps_root(&new_drive);
+        let new_common = new_base.join("common/Sample Game");
+        fs::create_dir_all(&new_common).unwrap();
+        fs::write(new_common.join("Game.exe"), b"MZ").unwrap();
+        fs::write(
+            new_base.join("appmanifest_42.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "format": 1,
+                "game_id": "42",
+                "title": "Sample Game",
+                "steam_app_id": 42,
+                "content_directory": "common/Sample Game",
+                "launcher_targets": [
+                    { "id": "t1", "name": "Game", "executable": "Game.exe", "primary": true }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let library_path = temp.path().join("os-ssd/library.json");
+        let old_base = steamtronapps_root(&old_drive);
+        let mut library = Library::open(&library_path).unwrap();
+        let game = Game {
+            id: "42".into(),
+            title: "Sample Game".into(),
+            metadata_app_id: Some(42),
+            metadata_source: Some(MetadataSource {
+                provider: "steam".into(),
+                id: 42,
+            }),
+            installation: Installation {
+                mode: InstallMode::Managed,
+                root: old_base.join("common/Sample Game"),
+                prefix: old_base.join("compatdata/Sample Game"),
+                proton: String::new(),
+                manifest: old_base.join("appmanifest_42.json"),
+                confirmed: true,
+            },
+            steam: None,
+            launch: LaunchSettings::default(),
+            launch_targets: Vec::new(),
+            fixes_enabled: true,
+            artwork: Artwork::default(),
+            setup_completed_at: None,
+        };
+        library.upsert_game(game).unwrap();
+        library.save_index().unwrap();
+
+        let report = adopt_drive_games_at(&library_path, &new_drive, None).unwrap();
+        assert_eq!(report.adopted.len(), 1);
+        assert_eq!(report.adopted[0].source, "relocated");
+
+        let reloaded = Library::open(&library_path).unwrap();
+        assert_eq!(reloaded.games().len(), 1);
+        let migrated = reloaded.game("42").unwrap();
+        assert_eq!(migrated.installation.root, new_common);
+        assert_eq!(migrated.launch_targets[0].executable, new_common.join("Game.exe"));
     }
 }

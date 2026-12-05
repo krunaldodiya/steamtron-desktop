@@ -175,3 +175,4 @@ Start every file from [`TEMPLATE.md`](TEMPLATE.md).
 | [0151](0151-linux-hidden-launch-root.md) | Linux hidden launch root for managed games | active | 2026-11-27 |
 | [0152](0152-linux-prefix-overlay.md) | Linux in-place `fuse-overlayfs` prefix layer for `:`-unsafe drives | superseded | 2026-12-05 |
 | [0153](0153-linux-prefixes-in-data-home.md) | Linux `umu` prefixes in data home (`~/.local/share/steamtron/prefixes`) | done | 2026-12-05 |
+| [0154](0154-portable-canonical-manifests.md) | Portable, canonical `appmanifest_*.json` and library relocation | done | 2026-12-05 |

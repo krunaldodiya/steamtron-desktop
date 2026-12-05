@@ -120,6 +120,8 @@ enum ManagedCommand {
     },
     /// Verify stored Steam registrations and clear pending states.
     Reconcile,
+    /// Normalize library.json and regenerate every drive appmanifest in canonical schema.
+    NormalizeManifests,
     /// Rewrite imported entries out of UmuTron paths into SteamTron's layout.
     DetachUmutron,
     /// List, install or remove managed fixes.
@@ -282,6 +284,16 @@ fn main() -> Result<()> {
             }
         }
         CommandKind::Managed { command } => {
+            if let ManagedCommand::NormalizeManifests = command {
+                let updated = steamtron_core::library::normalize_library_and_manifests();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "normalized": updated,
+                    }))?
+                );
+                return Ok(());
+            }
             let backend = platform_backend()?;
             match command {
                 ManagedCommand::Add {
@@ -353,6 +365,7 @@ fn main() -> Result<()> {
                         "games": library.games().len(),
                     }))?);
                 }
+                ManagedCommand::NormalizeManifests => unreachable!(),
                 ManagedCommand::Reconcile => {
                     let report =
                         steamtron_library::managed::reconcile_registrations(&backend)?;

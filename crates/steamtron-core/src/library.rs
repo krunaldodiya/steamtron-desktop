@@ -283,6 +283,194 @@ pub fn manifest_target_items(
     }
 }
 
+const INSTALLED_MANIFEST_STALE_KEYS: &[&str] = &[
+    "launch_targets",
+    "backup_format",
+    "components",
+    "content_archive",
+    "quicklook",
+    "integrity",
+    "integrity_format",
+    "integrity_sha256",
+];
+
+fn portable_prelaunch_spec(raw: &str, root: &Path) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return trimmed.replace('\\', "/");
+    }
+    if !root.as_os_str().is_empty() {
+        if let Ok(rel) = path.strip_prefix(root) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn resolve_manifest_proton_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if crate::runtime::is_portable_or_user_runner_spec(trimmed) {
+        if let Some(resolved) = crate::runtime::resolve_proton_spec(trimmed) {
+            return resolved.display().to_string();
+        }
+        return if Path::new(trimmed).exists() {
+            trimmed.to_owned()
+        } else {
+            String::new()
+        };
+    }
+    trimmed.to_owned()
+}
+
+/// Remove backup-only, legacy duplicate, and machine-specific keys from an
+/// installed `steamtronapps/appmanifest_*.json` object, normalizing its schema.
+pub fn normalize_installed_appmanifest_value(value: &mut serde_json::Value) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let before = serde_json::Value::Object(object.clone());
+
+    let needs_targets = !object
+        .get("launcher_targets")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| !items.is_empty());
+    if needs_targets {
+        if let Some(legacy) = object.get("launch_targets").cloned() {
+            if legacy.is_array() {
+                object.insert("launcher_targets".into(), legacy);
+            }
+        }
+    }
+    for key in INSTALLED_MANIFEST_STALE_KEYS {
+        object.remove(*key);
+    }
+
+    if !object.contains_key("format") {
+        object.insert("format".into(), serde_json::json!(1));
+    }
+    if !object.contains_key("fixes_enabled") {
+        object.insert("fixes_enabled".into(), serde_json::json!(true));
+    }
+    if !object.contains_key("launch_options") {
+        object.insert("launch_options".into(), serde_json::json!([]));
+    }
+    if !object.contains_key("launcher_targets") {
+        object.insert("launcher_targets".into(), serde_json::json!([]));
+    }
+
+    for dir_key in ["content_directory", "fixes_directory", "compatdata_directory", "launcher_relative_path"] {
+        if let Some(raw) = object.get(dir_key).and_then(serde_json::Value::as_str).map(str::to_owned) {
+            object.insert(dir_key.into(), serde_json::json!(raw.replace('\\', "/")));
+        }
+    }
+    if !object.contains_key("fixes_directory") {
+        let fixes_dir = object
+            .get("content_directory")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|value| value.strip_prefix("common/"))
+            .filter(|folder| !folder.is_empty())
+            .map(|folder| format!("fixes/{folder}"))
+            .unwrap_or_default();
+        object.insert("fixes_directory".into(), serde_json::json!(fixes_dir));
+    }
+
+    let settings_proton = object
+        .get("launch_settings")
+        .and_then(|s| s.get("proton"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let top_proton = object
+        .get("proton")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let raw_proton = if !settings_proton.is_empty() {
+        settings_proton
+    } else {
+        top_proton
+    };
+    let portable_proton = crate::runtime::portable_proton_spec(&raw_proton);
+    object.insert("proton".into(), serde_json::json!(portable_proton));
+
+    let mut settings_map = object
+        .get("launch_settings")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !settings_map.contains_key("environment") {
+        settings_map.insert("environment".into(), serde_json::json!({}));
+    }
+    if !settings_map.contains_key("prefix_mode") {
+        settings_map.insert("prefix_mode".into(), serde_json::json!(default_prefix_mode()));
+    }
+    settings_map.insert("proton".into(), serde_json::json!(portable_proton));
+    if !settings_map.contains_key("requires_steam") {
+        settings_map.insert("requires_steam".into(), serde_json::json!(false));
+    }
+    object.insert("launch_settings".into(), serde_json::Value::Object(settings_map));
+
+    let mut prelaunch_map = object
+        .get("prelaunch")
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if !prelaunch_map.contains_key("path") {
+        prelaunch_map.insert("path".into(), serde_json::json!(""));
+    }
+    if !prelaunch_map.contains_key("sha256") {
+        prelaunch_map.insert("sha256".into(), serde_json::json!(""));
+    }
+    object.insert("prelaunch".into(), serde_json::Value::Object(prelaunch_map));
+
+    serde_json::Value::Object(object.clone()) != before
+}
+
+/// Normalize every standalone or installed `appmanifest_*.json` file under
+/// `<drive>/SteamTronLibrary/steamtronapps` to the canonical portable schema.
+pub fn normalize_drive_appmanifests(base: &Path) -> Result<usize, LibraryError> {
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(LibraryError::io(base, error)),
+    };
+    let mut updated = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("appmanifest_") || !name.ends_with(".json") || name.ends_with(".cache.json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        if normalize_installed_appmanifest_value(&mut value) {
+            let content = serde_json::to_string_pretty(&value).map_err(|source| LibraryError::Json {
+                path: path.clone(),
+                source,
+            })?;
+            write_atomic(&path, content.as_bytes())?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
 impl Game {
     /// Build the per-game settings manifest (the game's config file).
     ///
@@ -310,6 +498,8 @@ impl Game {
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(folder);
+        let portable_proton = crate::runtime::portable_proton_spec(&self.launch.proton);
+        let portable_prelaunch = portable_prelaunch_spec(&self.launch.prelaunch, root);
         let primary = self
             .launch_targets
             .iter()
@@ -345,21 +535,40 @@ impl Game {
             "fixes_directory": format!("fixes/{folder}"),
             "launcher_relative_path": launcher_relative,
             "compatdata_directory": format!("compatdata/{prefix_name}"),
-            "proton": self.launch.proton,
+            "proton": portable_proton,
             "launch_options": self.launch.arguments,
             "launch_settings": {
                 "environment": self.launch.environment,
                 "prefix_mode": self.launch.prefix_mode,
-                "proton": self.launch.proton,
+                "proton": portable_proton,
                 "requires_steam": self.launch.requires_steam,
             },
             "prelaunch": {
-                "path": self.launch.prelaunch,
+                "path": portable_prelaunch,
                 "sha256": self.launch.prelaunch_sha256,
             },
             "fixes_enabled": self.fixes_enabled,
             "launcher_targets": targets,
         })
+    }
+
+    /// Merge live canonical settings over an existing on-disk `appmanifest`
+    /// object while stripping stale backup/UmuTron bloat keys.
+    pub fn merged_appmanifest(&self, existing: Option<&serde_json::Value>) -> serde_json::Value {
+        let mut payload = existing
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let generated = self.appmanifest();
+        if let (Some(target), Some(source)) = (payload.as_object_mut(), generated.as_object()) {
+            for key in INSTALLED_MANIFEST_STALE_KEYS {
+                target.remove(*key);
+            }
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        payload
     }
 
     /// Apply every manifest setting except launcher targets.
@@ -489,8 +698,9 @@ impl Game {
                 .get("proton")
                 .and_then(serde_json::Value::as_str)
             {
-                self.launch.proton = proton.to_owned();
-                self.installation.proton = proton.to_owned();
+                let resolved = resolve_manifest_proton_value(proton);
+                self.launch.proton = resolved.clone();
+                self.installation.proton = resolved;
                 proton_applied = true;
             }
             if let Some(requires) = settings
@@ -505,8 +715,9 @@ impl Game {
                 .get("proton")
                 .and_then(serde_json::Value::as_str)
             {
-                self.launch.proton = proton.to_owned();
-                self.installation.proton = proton.to_owned();
+                let resolved = resolve_manifest_proton_value(proton);
+                self.launch.proton = resolved.clone();
+                self.installation.proton = resolved;
             }
         }
         if let Some(options) = manifest
@@ -522,11 +733,21 @@ impl Game {
             .get("prelaunch")
             .and_then(serde_json::Value::as_object)
         {
-            self.launch.prelaunch = prelaunch
+            let raw_path = prelaunch
                 .get("path")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default()
-                .to_owned();
+                .trim();
+            self.launch.prelaunch = if raw_path.is_empty() {
+                String::new()
+            } else {
+                let candidate = Path::new(raw_path);
+                if candidate.is_absolute() {
+                    raw_path.to_owned()
+                } else {
+                    self.installation.root.join(candidate).display().to_string()
+                }
+            };
             self.launch.prelaunch_sha256 = prelaunch
                 .get("sha256")
                 .and_then(serde_json::Value::as_str)
@@ -688,6 +909,50 @@ fn rebase_with_prefix(existing: &Path, candidate: PathBuf) -> PathBuf {
     candidate
 }
 
+fn rebase_library_settings(settings: &mut LibrarySettings) {
+    for runner in &mut settings.proton_runners {
+        if !Path::new(runner).exists() {
+            if let Some(resolved) = crate::runtime::resolve_proton_spec(runner) {
+                *runner = resolved.display().to_string();
+            }
+        }
+    }
+    if !settings.default_proton.is_empty() && !Path::new(&settings.default_proton).exists() {
+        if let Some(resolved) = crate::runtime::resolve_proton_spec(&settings.default_proton) {
+            settings.default_proton = resolved.display().to_string();
+        }
+    }
+}
+
+fn relocate_managed_game_across_drives(drives: &[Drive], game: &mut Game) {
+    if game.installation.mode != InstallMode::Managed {
+        return;
+    }
+    if game.installation.manifest.is_file() || game.installation.root.is_dir() {
+        return;
+    }
+    let Some(manifest_name) = game.installation.manifest.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    if !manifest_name.starts_with("appmanifest_") || !manifest_name.ends_with(".json") {
+        return;
+    }
+    for drive in drives {
+        let candidate_base = steamtronapps_root(&drive.root);
+        let candidate_manifest = candidate_base.join(manifest_name);
+        if candidate_manifest.is_file() {
+            game.installation.manifest = candidate_manifest;
+            if let Some(folder) = game.installation.root.file_name() {
+                let candidate_root = candidate_base.join("common").join(folder);
+                if candidate_root.is_dir() {
+                    game.installation.root = candidate_root;
+                }
+            }
+            break;
+        }
+    }
+}
+
 /// Overlay the per-game config file, which is authoritative for settings.
 fn apply_appmanifest_from_disk(game: &mut Game) {
     if !is_managed_appmanifest(&game.installation.manifest) {
@@ -807,8 +1072,11 @@ impl Library {
             )));
         }
         validate(&document.settings, &document.drives, &document.games)?;
+        let mut settings = document.settings;
+        rebase_library_settings(&mut settings);
         let mut games = document.games;
         for game in &mut games {
+            relocate_managed_game_across_drives(&document.drives, game);
             normalize_install_mode(&document.drives, game);
             // The per-game config file wins over the library cache.
             apply_appmanifest_from_disk(game);
@@ -817,7 +1085,7 @@ impl Library {
         }
         Ok(Self {
             path,
-            settings: document.settings,
+            settings,
             drives: document.drives,
             games,
         })
@@ -1018,21 +1286,10 @@ pub fn set_default_drive(&mut self, id: &str) -> Result<(), LibraryError> {
             if !path.parent().is_some_and(Path::is_dir) {
                 continue;
             }
-            let mut payload = fs::read(path)
+            let existing = fs::read(path)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .filter(serde_json::Value::is_object)
-                .unwrap_or_else(|| serde_json::json!({}));
-            let generated = game.appmanifest();
-            if let (Some(target), Some(source)) =
-                (payload.as_object_mut(), generated.as_object())
-            {
-                // One canonical launcher key; remove the legacy duplicate.
-                target.remove("launch_targets");
-                for (key, value) in source {
-                    target.insert(key.clone(), value.clone());
-                }
-            }
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            let payload = game.merged_appmanifest(existing.as_ref());
             let content = serde_json::to_string_pretty(&payload).map_err(|source| {
                 LibraryError::Json {
                     path: path.clone(),
@@ -1062,6 +1319,32 @@ pub fn set_default_drive(&mut self, id: &str) -> Result<(), LibraryError> {
         write_atomic(&self.path, content.as_bytes())?;
         Ok(())
     }
+}
+
+/// Normalize the active `library.json` (rebasing relocated drives, moved
+/// Proton runners, and Linux `umu` prefixes) and regenerate every installed
+/// and standalone `appmanifest_*.json` file into the canonical portable schema.
+pub fn normalize_library_and_manifests() -> usize {
+    normalize_library_and_manifests_at(Library::default_path())
+}
+
+/// Same normalization as [`normalize_library_and_manifests`], for an explicit
+/// `library.json` path (used by tests and CLI helpers).
+pub fn normalize_library_and_manifests_at(library_path: impl Into<PathBuf>) -> usize {
+    let library_path = library_path.into();
+    let Ok(library) = Library::open(&library_path) else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    if library.save().is_ok() {
+        updated += library.games().len();
+    }
+    for drive in library.drives() {
+        if let Ok(count) = normalize_drive_appmanifests(&steamtronapps_root(&drive.root)) {
+            updated += count;
+        }
+    }
+    updated
 }
 
 /// Replace a file atomically; falls back to remove-then-rename on platforms
@@ -2325,5 +2608,104 @@ mod tests {
         steam_game.installation.prefix = steam_prefix.clone();
         assert!(!normalize_linux_umu_prefix(&mut steam_game));
         assert_eq!(steam_game.installation.prefix, steam_prefix);
+    }
+
+    #[test]
+    fn merged_appmanifest_strips_stale_bloat_and_stores_portable_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = temp.path().join("Entertainment");
+        let base = steamtronapps_root(&drive);
+        let root = base.join("common/Sample");
+        fs::create_dir_all(&root).unwrap();
+        let manifest_path = base.join("appmanifest_42.json");
+
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "backup_format": 2,
+                "components": {"content": {"name": "content.tar"}},
+                "content_archive": {"name": "content.tar"},
+                "quicklook": {"size_path": "/mnt/krunal/Games/Sample"},
+                "integrity": "integrity/integrity_42.json",
+                "integrity_format": 1,
+                "integrity_sha256": "deadbeef",
+                "details": {"size_bytes": 12345},
+                "launch_targets": [{"id": "old", "executable": "Old.exe", "primary": true}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut library = Library::open(temp.path().join("library.json")).unwrap();
+        library.add_drive(&drive, "test", true).unwrap();
+        let mut game = sample_game("42", "Sample", root.clone());
+        game.metadata_app_id = Some(42);
+        game.installation.manifest = manifest_path.clone();
+        game.launch.proton = "/home/alice/.local/share/steamtron/runners/GE-Proton11-16/proton".into();
+        game.launch.prelaunch = root.join("scripts/prelaunch.sh").display().to_string();
+        game.launch.prelaunch_sha256 = "abc".into();
+        library.upsert_game(game).unwrap();
+        library.save().unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(saved["proton"], "steamtron-runner:GE-Proton11-16");
+        assert_eq!(saved["launch_settings"]["proton"], "steamtron-runner:GE-Proton11-16");
+        assert_eq!(saved["prelaunch"]["path"], "scripts/prelaunch.sh");
+        assert_eq!(saved["details"]["size_bytes"], 12345);
+        for removed in [
+            "backup_format",
+            "components",
+            "content_archive",
+            "quicklook",
+            "integrity",
+            "integrity_format",
+            "integrity_sha256",
+            "launch_targets",
+        ] {
+            assert!(saved.get(removed).is_none(), "{removed} must be stripped");
+        }
+    }
+
+    #[test]
+    fn normalize_drive_appmanifests_upgrades_minimal_and_legacy_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = steamtronapps_root(temp.path());
+        fs::create_dir_all(&base).unwrap();
+        let minimal = base.join("appmanifest_814380.json");
+        fs::write(
+            &minimal,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "format": 1,
+                "game_id": "814380",
+                "title": "Sekiro",
+                "steam_app_id": 814380,
+                "content_directory": "common\\Sekiro",
+                "fixes_directory": "fixes\\Sekiro",
+                "compatdata_directory": "compatdata/Sekiro",
+                "launcher_relative_path": "",
+                "launch_options": [],
+                "launch_targets": [{"id": "t1", "name": "sekiro", "executable": "sekiro.exe", "primary": true}],
+                "proton": "/home/old/.local/share/umutron/proton-manager/runners/gone-proton",
+                "quicklook": {"size_path": "/mnt/krunal/Games/Sekiro"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let count = normalize_drive_appmanifests(&base).unwrap();
+        assert_eq!(count, 1);
+
+        let normalized: serde_json::Value =
+            serde_json::from_slice(&fs::read(&minimal).unwrap()).unwrap();
+        assert_eq!(normalized["content_directory"], "common/Sekiro");
+        assert_eq!(normalized["fixes_directory"], "fixes/Sekiro");
+        assert_eq!(normalized["proton"], "");
+        assert_eq!(normalized["launch_settings"]["proton"], "");
+        assert_eq!(normalized["launch_settings"]["prefix_mode"], "umu");
+        assert_eq!(normalized["fixes_enabled"], true);
+        assert_eq!(normalized["launcher_targets"][0]["executable"], "sekiro.exe");
+        assert!(normalized.get("launch_targets").is_none());
+        assert!(normalized.get("quicklook").is_none());
     }
 }

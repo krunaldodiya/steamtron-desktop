@@ -112,21 +112,11 @@ pub fn appmanifest_path(game: &Game) -> Result<PathBuf, LibraryError> {
 /// The generated fields own the launch target; fields the backup builder does
 /// not own (details, integrity, quicklook) are preserved.
 pub fn merged_game_appmanifest(game: &Game) -> Value {
-    let generated = game_appmanifest(game);
-    let mut payload = appmanifest_path(game)
+    let existing = appmanifest_path(game)
         .ok()
         .and_then(|path| fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    if let (Some(target), Some(source)) = (payload.as_object_mut(), generated.as_object()) {
-        // One canonical launcher key; remove the legacy duplicate.
-        target.remove("launch_targets");
-        for (key, value) in source {
-            target.insert(key.clone(), value.clone());
-        }
-    }
-    payload
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    game.merged_appmanifest(existing.as_ref())
 }
 
 /// Rewrite the game's appmanifest from the live library entry.
