@@ -6167,8 +6167,31 @@ fn available_library_drives() -> Result<Vec<serde_json::Value>, String> {
     Ok(result)
 }
 
+async fn adopt_drive_and_json(drive_root: std::path::PathBuf) -> Result<serde_json::Value, String> {
+    use steamtron_core::library::Library;
+
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let backend = platform_backend().ok();
+        steamtron_library::discovery::adopt_drive_games_at(
+            &Library::default_path(),
+            &drive_root,
+            backend.as_ref().map(|item| item as &dyn RegistrationBackend),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("Drive scan failed: {error}"))??;
+
+    let library = Library::load().map_err(|error| error.to_string())?;
+    let mut value = library_json(&library);
+    value["adopted_count"] = serde_json::json!(report.adopted.len());
+    value["adopted"] = serde_json::json!(report.adopted);
+    value["scan_warnings"] = serde_json::json!(report.warnings);
+    Ok(value)
+}
+
 #[tauri::command]
-fn add_library_drive(path: String) -> Result<serde_json::Value, String> {
+async fn add_library_drive(path: String) -> Result<serde_json::Value, String> {
     use steamtron_core::library::Library;
 
     require_auth()?;
@@ -6206,7 +6229,24 @@ fn add_library_drive(path: String) -> Result<serde_json::Value, String> {
         .add_drive(&root, label, default)
         .map_err(|error| error.to_string())?;
     library.save().map_err(|error| error.to_string())?;
-    Ok(library_json(&library))
+
+    adopt_drive_and_json(root).await
+}
+
+#[tauri::command]
+async fn scan_library_drive(id: String) -> Result<serde_json::Value, String> {
+    use steamtron_core::library::Library;
+
+    require_auth()?;
+    let library = Library::load().map_err(|error| error.to_string())?;
+    let drive = library
+        .drive(&id)
+        .cloned()
+        .ok_or_else(|| format!("unknown drive {id}"))?;
+    if !drive.root.is_dir() {
+        return Err("This drive is not mounted right now.".into());
+    }
+    adopt_drive_and_json(drive.root).await
 }
 
 #[tauri::command]
@@ -8348,11 +8388,20 @@ async fn regenerate_managed_manifests(game_id: String) -> Result<serde_json::Val
     let library = Library::load().map_err(|error| error.to_string())?;
     let game = library.game(&game_id).cloned().ok_or_else(|| "unknown game".to_string())?;
     let app_id = game.metadata_app_id.ok_or_else(|| "This game has no Steam App ID.".to_string())?;
+    let drive_base = steamtron_core::library::steamtronapps_base_for(&game);
     tauri::async_runtime::spawn_blocking(move || {
         use steamtron_library::managed::write_managed_manifests;
 
         let bundle = steamtron_library::download_bundle(&app_id.to_string()).map_err(|error| error.to_string())?;
         write_managed_manifests(&app_id.to_string(), &bundle.manifests).map_err(|error| error.to_string())?;
+        if let Some(base) = drive_base.as_deref() {
+            let _ = steamtron_library::discovery::write_drive_manifests(
+                base,
+                &app_id.to_string(),
+                Some(&bundle.lua),
+                &bundle.manifests,
+            );
+        }
         Ok::<_, String>(serde_json::json!({
             "appid": app_id,
             "manifests": bundle.manifests.len(),
@@ -8576,9 +8625,15 @@ fn ensure_verify_metadata(
             if destination.is_file() {
                 continue;
             }
-            let source = [cached.join(&name), cached_root.join(&name)]
-                .into_iter()
-                .find(|path| path.is_file());
+            let lua_dir = lua_path.parent().map(Path::to_path_buf);
+            let source = [
+                lua_dir.map(|dir| dir.join(&name)),
+                Some(cached.join(&name)),
+                Some(cached_root.join(&name)),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|path| path.is_file());
             if let Some(source) = source {
                 std::fs::copy(&source, &destination).map_err(|error| error.to_string())?;
             }
@@ -9832,6 +9887,7 @@ fn main() {
                 steamtron_library::managed::cleanup_legacy_lua_files();
                 steamtron_library::managed::organize_manifest_store();
                 steamtron_library::managed::populate_missing_appmanifests();
+                steamtron_library::discovery::backfill_drive_manifests();
                 let _ = std::fs::remove_file(
                     steamtron_core::paths::layout()
                         .diagnostics()
@@ -9974,6 +10030,7 @@ fn main() {
             app_version,
             update_library_settings,
             add_library_drive,
+            scan_library_drive,
             available_library_drives,
             set_default_library_drive,
             remove_library_drive,

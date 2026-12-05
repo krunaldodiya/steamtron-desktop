@@ -1324,14 +1324,78 @@ pub fn launch_root(content: &Path) -> Option<PathBuf> {
     Some(parent.join(".steamtron-junction").join(name))
 }
 
+/// Managed library root (`<drive>/SteamTronLibrary/steamtronapps`) for a game.
+pub fn steamtronapps_base_for(game: &Game) -> Option<PathBuf> {
+    if !game.installation.manifest.as_os_str().is_empty() {
+        if let Some(parent) = game.installation.manifest.parent() {
+            if !parent.as_os_str().is_empty() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    drive_root_for(&game.installation.root).map(|drive| steamtronapps_root(&drive))
+}
+
+/// Per-game persistent manifest directory (`<drive>/SteamTronLibrary/steamtronapps/manifests/<App ID>`).
+pub fn managed_manifests_dir(game: &Game) -> Option<PathBuf> {
+    let app_id = game.metadata_app_id?;
+    let base = steamtronapps_base_for(game)?;
+    Some(base.join("manifests").join(app_id.to_string()))
+}
+
 /// Local SteamTron copy of the game's Lua manifest.
 ///
-/// Added games keep this next to their managed content so downloads,
-/// verification, updates, and DLC detection work without a Steam install.
+/// Checks `manifests/<App ID>/<App ID>.lua` on the game's library drive first,
+/// then falls back to legacy `lua/<App ID>.lua`, keeping Lua and depot
+/// manifests persisted alongside content across OS reinstalls.
 pub fn managed_lua_path(game: &Game) -> Option<PathBuf> {
     let app_id = game.metadata_app_id?;
-    let base = game.installation.manifest.parent()?;
-    Some(base.join("lua").join(format!("{app_id}.lua")))
+    let base = steamtronapps_base_for(game)?;
+    let preferred = base.join("manifests").join(app_id.to_string()).join(format!("{app_id}.lua"));
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let legacy = base.join("lua").join(format!("{app_id}.lua"));
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    Some(preferred)
+}
+
+/// Find the most likely primary Windows launcher `.exe` inside `root`.
+pub fn detect_game_executable(root: &Path) -> Option<(PathBuf, String)> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    let mut stack = vec![root.to_path_buf()];
+    let blocked = ["_commonredist", "directx", "vcredist", "support", "tools", "redist"];
+    let skip_names = ["unins", "setup", "dxsetup", "vcredist", "crashhandler", "unitycrash", "launcher_installer"];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if path.is_dir() {
+                if !name.starts_with('.') && !blocked.iter().any(|block| name.contains(block)) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !name.ends_with(".exe") || skip_names.iter().any(|skip| name.contains(skip)) {
+                continue;
+            }
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            if best.as_ref().map(|(best_size, _)| size > *best_size).unwrap_or(true) {
+                best = Some((size, path));
+            }
+        }
+    }
+    best.map(|(_, path)| {
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("Game")
+            .to_owned();
+        (path, name)
+    })
 }
 
 fn validate(settings: &LibrarySettings, drives: &[Drive], games: &[Game]) -> Result<(), LibraryError> {
@@ -1777,6 +1841,15 @@ mod tests {
         assert_eq!(layout.content, layout.base.join("common").join("Sample"));
         assert_eq!(layout.fixes, layout.base.join("fixes").join("Sample"));
         assert_eq!(layout.manifest, layout.base.join("appmanifest_42.json"));
+        game.installation.manifest = layout.manifest.clone();
+        assert_eq!(
+            managed_manifests_dir(&game),
+            Some(layout.base.join("manifests").join("42"))
+        );
+        assert_eq!(
+            managed_lua_path(&game),
+            Some(layout.base.join("manifests").join("42").join("42.lua"))
+        );
     }
 
     #[test]

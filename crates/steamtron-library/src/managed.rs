@@ -1083,6 +1083,12 @@ pub fn add_managed_game_at(
         let path = manifest_dir.join(safe);
         fs::write(&path, data).map_err(|error| LibraryError::io(&path, error))?;
     }
+    let _ = crate::discovery::write_drive_manifests(
+        &layout.base,
+        &appid,
+        Some(&bundle.lua),
+        &bundle.manifests,
+    );
 
     let mut registered = false;
     let mut pending_restart = false;
@@ -1637,7 +1643,7 @@ mod tests {
         assert!(report.lua.starts_with("manifest-bundles/"));
         let game = Library::open(&library_path).unwrap().game("42").unwrap().clone();
         assert!(game.installation.manifest.is_file());
-        assert!(super::managed_lua_path(&game).is_none_or(|path| !path.exists()));
+        assert!(super::managed_lua_path(&game).is_some_and(|path| path.is_file()));
         assert!(game.steam.is_none());
         assert_eq!(game.launch.prefix_mode, "umu");
     }

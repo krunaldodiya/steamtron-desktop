@@ -19,6 +19,7 @@ pub mod updates;
 pub mod managed;
 pub mod cache;
 pub mod backup;
+pub mod discovery;
 
 pub(crate) const MAX_ARCHIVE: u64 = 128 * 1024 * 1024;
 
