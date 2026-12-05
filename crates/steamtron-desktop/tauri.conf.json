@@ -52,7 +52,8 @@
     "linux": {
       "deb": {
         "depends": [
-          "fuse-overlayfs"
+          "fuse-overlayfs",
+          "python3"
         ]
       }
     },

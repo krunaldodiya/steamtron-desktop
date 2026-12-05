@@ -5191,14 +5191,33 @@ function protonProgressMarkup(state) {
 }
 
 async function renderProtonSettings(host) {
-  const data = await invoke("proton_runners").catch(() => ({ runners: [], default: "" }));
+  const [data, umu] = await Promise.all([
+    invoke("proton_runners").catch(() => ({ runners: [], default: "" })),
+    IS_WINDOWS
+      ? Promise.resolve({ supported: false })
+      : invoke("umu_launcher_status").catch(() => ({ supported: true, installed: false, path: "", source: "missing", version: "", python_available: true })),
+  ]);
   const runners = data.runners || [];
   const defaultPath = data.default || "";
   const options = runners.map((runner) =>
     `<option value="${escape(runner.path)}"${runner.path === defaultPath ? " selected" : ""}>${escape(runner.name)}</option>`
   ).join("");
   const sources = ["GE-Proton", "UMU-Proton", "Proton-CachyOS", "Valve-Proton"];
+  const umuDetail = umu.installed
+    ? [umu.version, umu.source === "system" ? "System PATH" : umu.source === "custom" ? "Custom override" : "Managed by SteamTron", umu.path].filter(Boolean).join(" · ")
+    : (umu.python_available === false
+      ? "Not installed (Python 3 is required to run umu-run)"
+      : "Not installed yet (will download automatically on Play)");
+  const umuControl = umu.installed
+    ? `${umu.source === "steamtron" ? `<button id="setting-umu-install" class="secondary">Update UMU</button>` : `<span class="settings-badge ok">ready</span>`}`
+    : `<button id="setting-umu-install">Install UMU</button>`;
+  const umuSection = umu.supported
+    ? `<section class="settings-section"><h2>UMU Launcher</h2><p>Runs Proton inside the Steam Linux Runtime (sniper) container with automatic per-game protonfixes.</p><div class="settings-card">
+      <div class="settings-row"><div class="row-text"><strong>umu-run</strong><span>${escape(umuDetail)}</span></div><div class="row-control">${umuControl}</div></div>
+    </div></section>`
+    : "";
   host.innerHTML = `
+    ${umuSection}
     <section class="settings-section"><h2>Default Proton runner</h2><p>Used for new managed games unless a game overrides it.</p><div class="settings-card">
       <div class="settings-row"><div class="row-text"><strong>Default runner</strong><span>${escape(defaultPath || "Not selected")}</span></div><div class="row-control"><select id="setting-default-runner">${options || '<option value="">No runners installed</option>'}</select></div></div>
     </div></section>
@@ -5209,6 +5228,22 @@ async function renderProtonSettings(host) {
       </div>
       <div class="settings-card" id="proton-source-list"><div class="settings-row"><div class="row-text"><span>Loading releases…</span></div></div></div>
     </section>`;
+
+  const umuButton = host.querySelector("#setting-umu-install");
+  if (umuButton) umuButton.onclick = async () => {
+    umuButton.disabled = true;
+    const label = umuButton.textContent;
+    umuButton.textContent = "Installing…";
+    try {
+      const updated = await invoke("install_umu_launcher");
+      showToast(`UMU Launcher ready (${updated.version || updated.path})`);
+      await renderSettingsPage();
+    } catch (error) {
+      umuButton.disabled = false;
+      umuButton.textContent = label;
+      showToast(String(error), true);
+    }
+  };
 
   const select = host.querySelector("#setting-default-runner");
   if (select) select.onchange = async () => {

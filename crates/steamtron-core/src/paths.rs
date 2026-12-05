@@ -93,6 +93,14 @@ impl Layout {
         self.tools().join("7zz")
     }
 
+    pub fn umu_dir(&self) -> PathBuf {
+        self.tools().join("umu")
+    }
+
+    pub fn umu_run(&self) -> PathBuf {
+        self.umu_dir().join("umu-run")
+    }
+
     pub fn runners(&self) -> PathBuf {
         self.home().join("runners")
     }
@@ -262,6 +270,7 @@ mod tests {
         assert_eq!(layout.tools(), home.join("tools"));
         assert_eq!(layout.goldberg("2026_02_16"), home.join("tools/goldberg/gse_fork-2026_02_16"));
         assert_eq!(layout.steamless(), home.join("tools/steamless/steamless-linux"));
+        assert_eq!(layout.umu_run(), home.join("tools/umu/umu-run"));
         assert_eq!(layout.diagnostics_for("game-1"), home.join("diagnostics/game-1"));
         assert_eq!(layout.overlay_upper(), home.join("overlay-upper"));
         assert_eq!(layout.launch(), home.join("launch"));

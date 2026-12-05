@@ -431,9 +431,30 @@ fn main() -> Result<()> {
                         let _ = child.wait();
                         return Ok(());
                     }
-                    let plan = steamtron_core::runtime::managed_launch_plan(&game, target, &steam_root)?;
+                    #[cfg(not(target_os = "windows"))]
+                    let (mode, plan) = if let Some(umu_run) = steamtron_core::runtime::find_umu_run() {
+                        (
+                            "umu",
+                            steamtron_core::runtime::managed_umu_launch_plan(
+                                &game,
+                                target,
+                                &steam_root,
+                                &umu_run,
+                            )?,
+                        )
+                    } else {
+                        (
+                            "proton",
+                            steamtron_core::runtime::managed_launch_plan(&game, target, &steam_root)?,
+                        )
+                    };
+                    #[cfg(target_os = "windows")]
+                    let (mode, plan) = (
+                        "native",
+                        steamtron_core::runtime::managed_launch_plan(&game, target, &steam_root)?,
+                    );
                     let summary = serde_json::json!({
-                        "mode": "proton",
+                        "mode": mode,
                         "program": plan.program.display().to_string(),
                         "arguments": plan.arguments,
                         "environment": plan.environment,
@@ -457,7 +478,7 @@ fn main() -> Result<()> {
                         serde_json::to_string_pretty(&serde_json::json!({
                             "pid": child.id(),
                             "log": log.display().to_string(),
-                            "mode": "proton",
+                            "mode": mode,
                         }))?
                     );
                     let _ = child.wait();
