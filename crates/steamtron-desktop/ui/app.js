@@ -1668,6 +1668,49 @@ if (window.__TAURI__?.event?.listen) {
       if (appView === "game" && managedSelectedId === payload.gameId) renderManagedMode();
     }
   });
+  window.__TAURI__.event.listen("menu:action", async (event) => {
+    const action = String(event.payload || "");
+    if (action === "settings" || action === "about") {
+      if (action === "about") settingsTab = "general";
+      await openSettingsPage();
+      if (action === "about") {
+        const panel = settingsPage()?.querySelector(".settings-panel");
+        if (panel) panel.scrollTop = panel.scrollHeight;
+      }
+      return;
+    }
+    if (action === "scan-drives") {
+      try {
+        const snapshot = await invoke("library_snapshot");
+        const drives = snapshot?.drives || [];
+        let restored = 0;
+        let lastSnapshot = snapshot;
+        for (const drive of drives) {
+          const res = await invoke("scan_library_drive", { id: drive.id });
+          restored += res?.adopted_count || 0;
+          if (res) lastSnapshot = res;
+        }
+        managedLibrary = lastSnapshot;
+        settingsCache.library = lastSnapshot;
+        settingsCache.drives = null;
+        primeSettingsCache();
+        if (restored > 0) {
+          artworkCache.clear();
+          await load();
+        }
+        if (!settingsPage()?.classList.contains("hidden")) await renderSettingsPage();
+        showToast(restored > 0 ? `Restored ${restored} game${restored === 1 ? "" : "s"} from drives` : "All drives scanned · No new games found");
+      } catch (error) {
+        showToast(String(error), true);
+      }
+      return;
+    }
+    if (action.startsWith("nav:")) {
+      const target = action.slice(4);
+      if (!settingsPage()?.classList.contains("hidden")) closeSettingsPage();
+      if (["home", "library", "store"].includes(target)) setView(target, { focus: "restore" });
+    }
+  });
 }
 
 async function hydrateGameDetail(game) {

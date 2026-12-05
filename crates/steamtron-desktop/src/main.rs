@@ -11,6 +11,8 @@ mod dlc;
 mod download;
 mod fix_tools;
 mod igdb;
+#[cfg(target_os = "linux")]
+mod linux_desktop;
 #[cfg(target_os = "windows")]
 mod process_tree;
 mod proton_sources;
@@ -9863,6 +9865,8 @@ fn main() {
     if relaunch_gui_non_elevated() {
         std::process::exit(0);
     }
+    #[cfg(target_os = "linux")]
+    linux_desktop::configure_environment();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -9873,8 +9877,11 @@ fn main() {
         }))
         .setup(|app| {
             #[cfg(target_os = "linux")]
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.maximize();
+            {
+                linux_desktop::setup_global_menu(app)?;
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.maximize();
+                }
             }
             setup_tray(app)?;
             #[cfg(any(windows, target_os = "linux"))]

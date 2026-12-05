@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-auth"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "base64 0.22.1",
  "rand",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-core"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "libc",
  "regex",
@@ -4146,11 +4146,12 @@ dependencies = [
 
 [[package]]
 name = "steamtron-desktop"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "dbus",
  "flate2",
  "ksni",
  "libc",
@@ -4183,7 +4184,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-doctor"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "serde",
  "steamtron-core",
@@ -4193,7 +4194,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-library"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "chrono",
  "regex",
@@ -4212,7 +4213,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-overlay"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "sha2",
  "tempfile",
@@ -4223,7 +4224,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-overlay-cli"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "anyhow",
  "clap",
@@ -4238,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "steamtron-register"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "serde",
  "steamtron-core",

@@ -1,3 +1,24 @@
+## [0.1.83] - 2026-12-05
+
+### Added
+
+- Added distro-agnostic Linux desktop environment integration at startup
+  (`linux_desktop::configure_environment` and `setup_global_menu`):
+  - Queries the running Wayland compositor's decoration protocols: on
+    compositors that advertise `zxdg_decoration_manager_v1` without legacy
+    `org_kde_kwin_server_decoration_manager` (such as KDE Plasma / KWin,
+    Cutefish, Hyprland, and Sway) when XWayland (`DISPLAY`) is available and
+    `GDK_BACKEND` is unset, automatically selects `GDK_BACKEND=x11` and
+    `GTK_CSD=0` so the OS window manager draws its native titlebar and window
+    buttons, while keeping native Wayland on CSD desktops such as GNOME,
+    Ubuntu, and Fedora Workstation.
+  - Queries `com.canonical.AppMenu.Registrar` on the session D-Bus and checks
+    for `libappmenu-gtk-module.so`: when a desktop global menu bar is active,
+    enables `appmenu-gtk-module` and registers a native `File`, `Edit`, `View`,
+    `Window`, and `Help` menu bar wired to app navigation, Settings, Drive
+    Scan, Diagnostic Logs, and window controls; desktops without a global menu
+    stay clean without an in-window menu strip.
+
 ## [0.1.82] - 2026-12-05
 
 ### Added
