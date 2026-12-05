@@ -1,3 +1,21 @@
+## [0.1.82] - 2026-12-05
+
+### Added
+
+- Persisted per-game `<App ID>.lua` and depot `*.manifest` files directly on
+  each game's library drive under
+  `<drive>/SteamTronLibrary/steamtronapps/manifests/<App ID>/` alongside
+  `common/`, `compatdata/`, `fixes/`, and `appmanifest_<App ID>.json` across
+  downloads, managed additions, backup imports, manifest regeneration/verify,
+  and startup backfill (`backfill_drive_manifests`).
+- Adding or scanning a library drive (**Settings → Storage → Scan**) now
+  automatically detects and restores existing games from
+  `appmanifest_<App ID>.json` and `manifests/<App ID>/` (as well as orphan
+  `common/<Folder>` directories), re-rooting launch targets, sanitizing
+  cross-OS launch fields between Windows and Linux, restoring global manifest
+  bundles, refreshing Steam registration and artwork, and reporting the number
+  of restored games.
+
 ## [0.1.81] - 2026-12-05
 
 ### Added

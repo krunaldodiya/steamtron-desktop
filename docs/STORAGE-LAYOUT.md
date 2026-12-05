@@ -75,6 +75,7 @@ Rules:
   common/<Game>/                 installed content
   compatdata/<Game>/             prefix created by SteamTron
   fixes/<Game>/                  single fixes location
+  manifests/<App ID>/            persisted Lua + depot manifests
   appmanifest_<App ID>.json      managed manifest (optional)
 ```
 

@@ -766,6 +766,14 @@ fn import_one(library: &mut Library, drive: &Path, imported: &ImportedGame) -> R
         let app = appid.to_string();
         crate::write_persistent_bundle(&app, lua, &imported.manifests)?;
         crate::managed::write_managed_manifests(&app, &imported.manifests)?;
+        if let Some(drive_base) = steamtron_core::library::steamtronapps_base_for(&game) {
+            let _ = crate::discovery::write_drive_manifests(
+                &drive_base,
+                &app,
+                Some(lua),
+                &imported.manifests,
+            );
+        }
     }
     game.installation.confirmed = confirmed_before || game.installation.root.is_dir();
     game.setup_completed_at = setup_before.or_else(|| game.installation.confirmed.then_some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64));

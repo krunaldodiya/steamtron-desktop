@@ -248,44 +248,7 @@ pub(crate) fn smd_lua(app_id: u32, lua_path: &Path, cache: &Path) -> Result<Path
 }
 
 pub(crate) fn detect_launch_target(root: &Path) -> Option<(PathBuf, String)> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    let mut stack = vec![root.to_path_buf()];
-    let blocked = ["_commonredist", "directx", "vcredist", "support", "tools", "redist"];
-    while let Some(directory) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if !blocked.iter().any(|block| name.contains(block)) {
-                    stack.push(path);
-                }
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !name.ends_with(".exe") {
-                continue;
-            }
-            if ["unins", "setup", "dxsetup", "vcredist", "crashhandler", "unitycrash", "launcher_installer"]
-                .iter()
-                .any(|skip| name.contains(skip))
-            {
-                continue;
-            }
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            if best.as_ref().map(|(best_size, _)| size > *best_size).unwrap_or(true) {
-                best = Some((size, path));
-            }
-        }
-    }
-    best.map(|(_, path)| {
-        let name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("Game")
-            .to_owned();
-        (path, name)
-    })
+    steamtron_core::library::detect_game_executable(root)
 }
 
 fn process_paused(pid: u32) -> bool {
@@ -764,6 +727,14 @@ fn bundle_lua_path(game: &steamtron_core::library::Game, cache: &Path) -> Result
     let bundle = steamtron_library::download_bundle(&app_id.to_string()).map_err(|error| {
         format!("The Lua manifest is missing and could not be read from the bundle store: {error}")
     })?;
+    if let Some(drive_base) = steamtron_core::library::steamtronapps_base_for(game) {
+        let _ = steamtron_library::discovery::write_drive_manifests(
+            &drive_base,
+            &app_id.to_string(),
+            Some(&bundle.lua),
+            &bundle.manifests,
+        );
+    }
     let directory = cache.join("bundles");
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let path = directory.join(format!("{app_id}.lua"));

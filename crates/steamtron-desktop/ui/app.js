@@ -4991,8 +4991,13 @@ async function showAddDriveDialog() {
       settingsCache.drives = null;
       primeSettingsCache();
       close();
+      if (result.adopted_count > 0) {
+        artworkCache.clear();
+        await load();
+      }
       await renderSettingsPage();
-      showToast("Drive added");
+      const count = result.adopted_count || 0;
+      showToast(count > 0 ? `Drive added · Restored ${count} game${count === 1 ? "" : "s"}` : "Drive added");
     } catch (error) {
       stop();
       showToast(String(error), true);
@@ -5060,7 +5065,7 @@ async function renderStorageSettings(host) {
       : "";
     return `<div class="settings-row drive-row">
       <div class="row-text"><strong>${escape(displayDriveLabel(drive))}${drive.default ? " · Default" : ""}</strong><span>${escape(displayDriveRoot(drive.root))} · ${gamesOn(drive)} game${gamesOn(drive) === 1 ? "" : "s"}</span>${usage}</div>
-      <div class="row-control">${drive.default ? "" : `<button data-default-drive="${escape(drive.id)}">Make default</button>`}<button data-open-drive="${escape(drive.root)}">Open</button><button class="danger" data-remove-drive="${escape(drive.id)}">Remove</button></div>
+      <div class="row-control">${drive.default ? "" : `<button data-default-drive="${escape(drive.id)}">Make default</button>`}<button data-scan-drive="${escape(drive.id)}">Scan</button><button data-open-drive="${escape(drive.root)}">Open</button><button class="danger" data-remove-drive="${escape(drive.id)}">Remove</button></div>
     </div>`;
   }).join("");
   host.innerHTML = `
@@ -5078,6 +5083,28 @@ async function renderStorageSettings(host) {
       ${settingsRow("Library file", libraryPath || "Unavailable", "")}
     </div></section>`;
 
+  for (const button of host.querySelectorAll("[data-scan-drive]")) {
+    button.onclick = async () => {
+      const stop = busy(button, "Scanning…");
+      try {
+        const result = await invoke("scan_library_drive", { id: button.dataset.scanDrive });
+        managedLibrary = result;
+        settingsCache.library = result;
+        settingsCache.drives = null;
+        primeSettingsCache();
+        if (result.adopted_count > 0) {
+          artworkCache.clear();
+          await load();
+        }
+        await renderSettingsPage();
+        const count = result.adopted_count || 0;
+        showToast(count > 0 ? `Restored ${count} game${count === 1 ? "" : "s"} from drive` : "No new games found on drive");
+      } catch (error) {
+        stop();
+        showToast(String(error), true);
+      }
+    };
+  }
   for (const button of host.querySelectorAll("[data-open-drive]")) {
     button.onclick = async () => {
       try { await invoke("open_path", { path: button.dataset.openDrive }); }
