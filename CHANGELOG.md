@@ -1,3 +1,22 @@
+## [0.1.85] - 2026-12-05
+
+### Changed
+
+- Moved all Linux `umu` Wine/Proton prefixes to a single native POSIX
+  location under `<data home>/steamtron/prefixes/<Game>` (typically
+  `~/.local/share/steamtron/prefixes/<Game>`):
+  - Updates `managed_prefix_for` / `game_layout` in `steamtron-core`, drive
+    adoption in `steamtron-library`, and appmanifest/library loading so Linux
+    `umu` prefixes live solely in `prefixes/<Game>` (never split between
+    `compatdata/<Game>` on NTFS and an overlay `upper/` directory), while
+    automatically migrating existing `compatdata/<Game>` entries on load or
+    launch and keeping Steam-owned (`prefix_mode == "steam"`) prefixes and
+    Windows per-drive `compatdata/<Game>` intact.
+  - Removes the `v0.1.84` `LinuxPrefixOverlay` / `--prefix-only` prefix overlay
+    layer from `steamtron-overlay`, `steamtron-core`, and `steamtron-desktop`,
+    keeping the fixes overlay (`LinuxOverlay`), `fusermount3 -u` retry polish,
+    and `IntxLNK` stub cleanup in `.steamtron-junction`.
+
 ## [0.1.84] - 2026-12-05
 
 ### Fixed

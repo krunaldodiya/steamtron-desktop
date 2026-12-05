@@ -507,7 +507,7 @@ pub fn plan_umutron_library(path: impl AsRef<Path>) -> Result<ImportPlan, Import
                 .unwrap_or_else(|_| game.id.clone());
             game.installation.mode = InstallMode::Managed;
             game.installation.root = base.join("common").join(&folder);
-            game.installation.prefix = base.join("compatdata").join(&folder);
+            game.installation.prefix = crate::library::managed_prefix_for(&base, &folder);
             game.installation.manifest = base.join(format!(
                 "appmanifest_{}.json",
                 game.metadata_app_id

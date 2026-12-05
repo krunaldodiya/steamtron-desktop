@@ -1261,7 +1261,10 @@ mod tests {
         assert_eq!(report.game_id, "42");
         assert!(backend.verify("42").unwrap().registered);
         assert!(report.root.ends_with("SteamTronLibrary/steamtronapps/common/Sample Game"));
+        #[cfg(windows)]
         assert!(report.prefix.ends_with("SteamTronLibrary/steamtronapps/compatdata/Sample Game"));
+        #[cfg(not(windows))]
+        assert!(report.prefix.ends_with("prefixes/Sample Game"));
 
         let library = Library::open(&library_path).unwrap();
         let game = library.game("42").unwrap();

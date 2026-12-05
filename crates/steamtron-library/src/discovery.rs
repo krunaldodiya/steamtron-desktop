@@ -583,13 +583,37 @@ pub fn adopt_drive_games_at(
             .map(str::to_owned)
             .or_else(|| safe_folder(&title).ok())
             .unwrap_or_else(|| id.clone());
+        let manifest_prefix_mode = manifest
+            .get("launch_settings")
+            .and_then(|s| s.get("prefix_mode"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("umu");
         let prefix = manifest
             .get("compatdata_directory")
             .and_then(serde_json::Value::as_str)
             .map(|value| value.replace('\\', "/"))
             .filter(|value| !value.trim().is_empty())
-            .map(|value| base.join(value))
-            .unwrap_or_else(|| base.join("compatdata").join(&folder_name));
+            .map(|value| {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = manifest_prefix_mode;
+                    base.join(value)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    if manifest_prefix_mode == "steam" {
+                        base.join(value)
+                    } else {
+                        let name = Path::new(&value)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| !n.is_empty() && *n != "pfx")
+                            .unwrap_or(&folder_name);
+                        steamtron_core::library::managed_prefix_for(&base, name)
+                    }
+                }
+            })
+            .unwrap_or_else(|| steamtron_core::library::managed_prefix_for(&base, &folder_name));
 
         let mut game = Game {
             id: id.clone(),
@@ -742,7 +766,7 @@ pub fn adopt_drive_games_at(
             installation: Installation {
                 mode: InstallMode::Managed,
                 root: folder_path.clone(),
-                prefix: base.join("compatdata").join(folder_name),
+                prefix: steamtron_core::library::managed_prefix_for(&base, &folder_name),
                 proton: String::new(),
                 manifest: base.join(manifest_name),
                 confirmed: true,

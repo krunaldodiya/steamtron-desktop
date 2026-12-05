@@ -131,7 +131,8 @@ impl Layout {
         self.home().join("launch")
     }
 
-    /// Default prefixes for games that do not live on a managed drive.
+    /// Wine/Proton prefix root (`<data home>/steamtron/prefixes`): single
+    /// location for all Linux `umu` prefixes and fallback for standalone entries.
     pub fn prefixes(&self) -> PathBuf {
         self.home().join("prefixes")
     }

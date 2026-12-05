@@ -183,69 +183,6 @@ pub fn wine_prefix_path(prefix: &Path) -> PathBuf {
     compat_data_path(prefix)
 }
 
-#[cfg(not(target_os = "windows"))]
-const COLON_PROBE_NAME: &str = ".steamtron-colon-probe::";
-
-/// Closest existing directory at or above `path`.
-#[cfg(not(target_os = "windows"))]
-fn closest_existing_dir(path: &Path) -> Option<PathBuf> {
-    path.ancestors()
-        .find(|candidate| candidate.is_dir())
-        .map(Path::to_path_buf)
-}
-
-/// Does `directory` reject Wine-style `dosdevices/<letter>::` symlinks?
-#[cfg(not(target_os = "windows"))]
-fn rejects_colon_symlinks(directory: &Path) -> std::io::Result<bool> {
-    let probe = directory.join(COLON_PROBE_NAME);
-    match std::os::unix::fs::symlink("/dev/null", &probe) {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            Ok(false)
-        }
-        Err(error) => {
-            let code = error.raw_os_error();
-            if code == Some(libc::EEXIST) {
-                let _ = fs::remove_file(&probe);
-                Ok(false)
-            } else if matches!(
-                code,
-                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::ENOENT)
-            ) {
-                Ok(true)
-            } else {
-                Err(error)
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn prefix_needs_overlay_with<F>(prefix: &Path, rejects: F) -> Result<bool, RuntimeError>
-where
-    F: Fn(&Path) -> std::io::Result<bool>,
-{
-    let compat = compat_data_path(prefix);
-    if compat.as_os_str().is_empty() {
-        return Ok(false);
-    }
-    let Some(probe_dir) = closest_existing_dir(&compat) else {
-        return Ok(false);
-    };
-    rejects(&probe_dir).map_err(|error| RuntimeError::Io {
-        path: probe_dir,
-        source: error,
-    })
-}
-
-/// Whether `prefix` lives on a filesystem that rejects Wine's `X::` symlinks
-/// (such as Linux `ntfs3` with `ads` enabled) and needs a `fuse-overlayfs`
-/// writable layer during Play.
-#[cfg(not(target_os = "windows"))]
-pub fn prefix_needs_overlay(prefix: &Path) -> Result<bool, RuntimeError> {
-    prefix_needs_overlay_with(prefix, rejects_colon_symlinks)
-}
-
 #[cfg(unix)]
 fn current_unix_username() -> Option<String> {
     unsafe {
@@ -399,9 +336,7 @@ pub fn apply_umu_environment(
 ) -> Result<PathBuf, RuntimeError> {
     let steam_mode = game.launch.prefix_mode == "steam";
     let wine_prefix = wine_prefix_path(&game.installation.prefix);
-    if !prefix_needs_overlay(&wine_prefix)? {
-        prepare_umu_prefix(&wine_prefix)?;
-    }
+    prepare_umu_prefix(&wine_prefix)?;
     environment.insert(
         "PROTONPATH".into(),
         proton_dir(proton).display().to_string(),
@@ -879,31 +814,5 @@ mod tests {
             plan.environment.get("PRESSURE_VESSEL_FILESYSTEMS_RW").map(String::as_str),
             Some(format!("/custom:{}", root.display()).as_str())
         );
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn prefix_needs_overlay_is_false_on_posix_and_cleans_probe() {
-        let temp = tempfile::tempdir().unwrap();
-        let prefix = temp.path().join("compatdata/My Game");
-        assert!(!prefix_needs_overlay(&prefix).unwrap());
-        assert!(!temp.path().join(COLON_PROBE_NAME).exists());
-        assert!(!prefix.exists(), "probing must not create missing dirs");
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn prefix_needs_overlay_probes_closest_existing_parent_for_pfx() {
-        let temp = tempfile::tempdir().unwrap();
-        let compat = temp.path().join("compatdata/My Game");
-        fs::create_dir_all(&compat).unwrap();
-        let seen = std::cell::RefCell::new(None);
-        let needs = prefix_needs_overlay_with(&compat.join("pfx"), |dir| {
-            *seen.borrow_mut() = Some(dir.to_path_buf());
-            Ok(true)
-        })
-        .unwrap();
-        assert!(needs);
-        assert_eq!(seen.into_inner(), Some(compat));
     }
 }

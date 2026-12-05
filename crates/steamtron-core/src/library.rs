@@ -419,15 +419,48 @@ impl Game {
                 }
             }
         }
+        if let Some(settings) = manifest
+            .get("launch_settings")
+            .and_then(serde_json::Value::as_object)
+        {
+            if let Some(mode) = settings
+                .get("prefix_mode")
+                .and_then(serde_json::Value::as_str)
+            {
+                self.launch.prefix_mode = mode.to_owned();
+            }
+        }
         if let Some(prefix) = manifest
             .get("compatdata_directory")
             .and_then(serde_json::Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            self.installation.prefix = rebase_with_prefix(
-                &self.installation.prefix,
-                base.join(prefix),
-            );
+            #[cfg(target_os = "windows")]
+            {
+                self.installation.prefix = rebase_with_prefix(
+                    &self.installation.prefix,
+                    base.join(prefix),
+                );
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if self.launch.prefix_mode == "steam" {
+                    self.installation.prefix = rebase_with_prefix(
+                        &self.installation.prefix,
+                        base.join(prefix),
+                    );
+                } else {
+                    let folder = Path::new(&prefix.replace('\\', "/"))
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty() && *name != "pfx")
+                        .and_then(|name| safe_folder(name).ok())
+                        .unwrap_or_else(|| {
+                            safe_folder(&self.title).unwrap_or_else(|_| self.id.clone())
+                        });
+                    self.installation.prefix = crate::paths::layout().prefixes().join(folder);
+                }
+            }
         }
 
         let mut proton_applied = false;
@@ -779,6 +812,8 @@ impl Library {
             normalize_install_mode(&document.drives, game);
             // The per-game config file wins over the library cache.
             apply_appmanifest_from_disk(game);
+            #[cfg(not(target_os = "windows"))]
+            normalize_linux_umu_prefix(game);
         }
         Ok(Self {
             path,
@@ -929,7 +964,7 @@ impl Library {
         let folder = safe_folder(&game.title).unwrap_or_else(|_| game.id.clone());
         game.installation.mode = InstallMode::Managed;
         game.installation.root = base.join("common").join(&folder);
-        game.installation.prefix = base.join("compatdata").join(&folder);
+        game.installation.prefix = managed_prefix_for(&base, &folder);
         game.installation.manifest = base.join(format!(
             "appmanifest_{}.json",
             game.metadata_app_id
@@ -1305,11 +1340,64 @@ pub fn game_layout(drive_root: &Path, game: &Game) -> Result<GameLayout, Library
         .unwrap_or_else(|| format!("appmanifest_{}.json", game.id));
     Ok(GameLayout {
         content: base.join("common").join(&folder),
-        prefix: base.join("compatdata").join(&folder),
+        prefix: managed_prefix_for(&base, &folder),
         fixes: base.join("fixes").join(&folder),
         manifest: base.join(manifest_name),
         base,
     })
+}
+
+/// Prefix directory for a managed `umu` game.
+///
+/// Windows keeps Wine/Proton prefixes alongside the game in
+/// `SteamTronLibrary/steamtronapps/compatdata/<Game>`; Linux puts them in a
+/// single native POSIX location under `<data home>/steamtron/prefixes/<Game>`
+/// so kernel `ntfs3` (`ads`) never rejects Wine `X::` symlinks and no prefix
+/// files are split across disks or FUSE overlays.
+pub fn managed_prefix_for(base: &Path, folder: &str) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        base.join("compatdata").join(folder)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = base;
+        crate::paths::layout().prefixes().join(folder)
+    }
+}
+
+/// Migrate a Linux `umu` managed game whose prefix still points into a
+/// drive's `compatdata/` folder onto `<data home>/steamtron/prefixes/<Game>`.
+#[cfg(not(target_os = "windows"))]
+pub fn normalize_linux_umu_prefix(game: &mut Game) -> bool {
+    if game.installation.mode != InstallMode::Managed || game.launch.prefix_mode == "steam" {
+        return false;
+    }
+    let prefixes_root = crate::paths::layout().prefixes();
+    if game.installation.prefix.starts_with(&prefixes_root) {
+        return false;
+    }
+    let compat = crate::runtime::compat_data_path(&game.installation.prefix);
+    let folder = compat
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .and_then(|name| safe_folder(name).ok())
+        .or_else(|| {
+            game.installation
+                .root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| safe_folder(name).ok())
+        })
+        .or_else(|| safe_folder(&game.title).ok())
+        .unwrap_or_else(|| game.id.clone());
+    let resolved = prefixes_root.join(folder);
+    if game.installation.prefix == resolved {
+        return false;
+    }
+    game.installation.prefix = resolved;
+    true
 }
 
 /// Hidden public launch root for a managed game's content folder.
@@ -2205,5 +2293,37 @@ mod tests {
         assert_eq!(manifest["launcher_targets"][0]["executable"], "Play.exe");
         assert_eq!(manifest["legacy"], "keep");
         assert!(manifest.get("launch_targets").is_none());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn linux_umu_prefixes_resolve_in_data_home_while_steam_prefix_stays_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let drive = temp.path().join("Entertainment");
+        let base = steamtronapps_root(&drive);
+        let root = base.join("common/God of War");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut umu_game = sample_game("1593500", "God of War", root.clone());
+        let layout = game_layout(&drive, &umu_game).unwrap();
+        assert_eq!(
+            layout.prefix,
+            crate::paths::layout().prefixes().join("God of War")
+        );
+
+        umu_game.installation.prefix = base.join("compatdata/God of War");
+        assert!(normalize_linux_umu_prefix(&mut umu_game));
+        assert_eq!(
+            umu_game.installation.prefix,
+            crate::paths::layout().prefixes().join("God of War")
+        );
+        assert!(!normalize_linux_umu_prefix(&mut umu_game));
+
+        let mut steam_game = sample_game("1593500", "God of War", root);
+        let steam_prefix = temp.path().join("Steam/steamapps/compatdata/1593500");
+        steam_game.launch.prefix_mode = "steam".into();
+        steam_game.installation.prefix = steam_prefix.clone();
+        assert!(!normalize_linux_umu_prefix(&mut steam_game));
+        assert_eq!(steam_game.installation.prefix, steam_prefix);
     }
 }

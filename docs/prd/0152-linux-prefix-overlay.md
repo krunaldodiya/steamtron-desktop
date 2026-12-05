@@ -1,6 +1,6 @@
 # Linux in-place `fuse-overlayfs` prefix layer for `:`-unsafe drives
 
-- Status: done
+- Status: superseded by 0153
 - Date: 2026-12-05
 - Branch: `fix/linux-game-launch`
 - Areas: `steamtron-core` (runtime), `steamtron-overlay` (linux), `steamtron-desktop` (launch, overlay wrapper)

@@ -13,9 +13,7 @@ use uuid::Uuid;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{
-    LinuxOverlay, LinuxPrefixOverlay, check_platform_support, is_mounted, unmount_if_mounted,
-};
+pub use linux::{LinuxOverlay, check_platform_support};
 
 #[cfg(target_os = "windows")]
 mod windows;

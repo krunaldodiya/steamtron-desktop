@@ -38,7 +38,7 @@ auth token; an empty value is ignored.
   play-history/<game id>.json  recent-play evidence rows
   overlay-upper/<key>/         persistent copy-on-write layers, keyed by game
   launch/                      launch-request.json, launch-session.json, locks
-  prefixes/<game id>/          default prefix when a game is not on a managed drive
+  prefixes/<Game>/             Linux Wine/Proton prefixes (and standalone fallback)
   backups/                     portable backup archives created by the app
   integrity/                   snapshots used by Installed Files
   api-token.json               account token (kept here for compatibility)
@@ -73,7 +73,7 @@ Rules:
 ```text
 <drive>/SteamTronLibrary/steamtronapps/
   common/<Game>/                 installed content
-  compatdata/<Game>/             prefix created by SteamTron
+  compatdata/<Game>/             Windows prefix created by SteamTron (Linux prefixes live in `<data>/steamtron/prefixes/<Game>/`)
   fixes/<Game>/                  single fixes location
   manifests/<App ID>/            persisted Lua + depot manifests
   appmanifest_<App ID>.json      managed manifest (optional)

@@ -148,37 +148,3 @@ fn overlays_fixes_and_persists_writes() {
     );
     reopened.unmount().unwrap();
 }
-
-#[test]
-fn prefix_overlay_mounts_in_place_and_allows_colon_symlinks() {
-    if !Path::new("/usr/bin/fuse-overlayfs").is_file() {
-        return;
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let compat = temp.path().join("compatdata/Sample Game");
-    let data_home = temp.path().join("data");
-    fs::create_dir_all(compat.join("pfx/dosdevices")).unwrap();
-    fs::write(compat.join("pfx/system.reg"), "base-registry").unwrap();
-
-    let mut overlay = steamtron_overlay::LinuxPrefixOverlay::with_data_home(
-        &compat,
-        Some("42"),
-        &data_home,
-    );
-    overlay.mount().unwrap();
-    assert!(steamtron_overlay::is_mounted(&compat));
-    assert_eq!(
-        fs::read_to_string(compat.join("pfx/system.reg")).unwrap(),
-        "base-registry"
-    );
-    std::os::unix::fs::symlink("/dev/null", compat.join("pfx/dosdevices/d::")).unwrap();
-    assert_eq!(
-        fs::read_link(compat.join("pfx/dosdevices/d::")).unwrap(),
-        Path::new("/dev/null")
-    );
-    overlay.unmount().unwrap();
-    assert!(!steamtron_overlay::is_mounted(&compat));
-    assert!(compat.join("pfx/system.reg").is_file());
-    assert!(!compat.join("pfx/dosdevices/d::").exists());
-    assert!(overlay.upper().join("pfx/dosdevices/d::").is_symlink());
-}
