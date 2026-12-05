@@ -1,3 +1,20 @@
+## [0.1.84] - 2026-12-05
+
+### Fixed
+
+- Added an automatic in-place `fuse-overlayfs` Wine prefix layer on Linux
+  (`prefix_needs_overlay` in `steamtron-core` and `LinuxPrefixOverlay` in
+  `steamtron-overlay`) when `compatdata/<Game>` sits on a filesystem that
+  rejects `::` device symlinks (such as Linux 7.1+ `ntfs3` with `ads` enabled):
+  - Keeps `compatdata/<Game>` in place on its library drive while routing writes
+    and POSIX symlinks (`dosdevices/<letter>::`, Proton DLL symlinks) to a
+    persistent per-game `upper/` layer under the Linux data home during Play.
+  - Covers both fixes-overlay launches and direct (no-fixes) managed launches
+    (`--prefix-only`), cleans up stale mounts on startup/Stop, retries
+    `fusermount3 -u` briefly before `-uz` so `wineserver` flushes registry hives,
+    and cleans leftover `IntxLNK` stub files in `.steamtron-junction`.
+  - Leaves `ext4`, `btrfs`, `ntfs-3g`, and Windows launches unchanged.
+
 ## [0.1.83] - 2026-12-05
 
 ### Added
